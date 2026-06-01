@@ -1,9 +1,11 @@
 import os
 from environs import env
-from googleapiclient.discovery import build
+from pydantic import BaseModel
+from typing import List, Optional
 from google.oauth2.credentials import Credentials
 from negogv_log import setup_logger, log_exception
 from google.auth.transport.requests import Request
+from googleapiclient.discovery import build, Resource
 from google_auth_oauthlib.flow import InstalledAppFlow
 
 
@@ -12,11 +14,44 @@ SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
 TOKEN = env.str("TOKEN")
 LOGS = env.str("LOGS")
 CREDENTIALS = env.str("CREDENTIALS")
+SAVETO_PATH = env.str("SAVETO_PATH")
+CURRENT_USER = env.str("CURRENT_USER")
 
-lg = setup_logger(LOGS, "ERROR")
+
+lg = setup_logger(LOGS)
 
 
-def get_service():
+class MessageHeader(BaseModel):
+    name: str
+    value: str
+
+
+class MessageBody(BaseModel):
+    size: int
+    data: Optional[str] = None
+
+
+class MessagePart(BaseModel):
+    partId: str
+    mimeType: str
+    filename: Optional[str]
+    headers: Optional[List[MessageHeader]] = None
+    body: MessageBody
+    parts: Optional[List["MessagePart"]] = None
+
+
+class Message(BaseModel):
+    id: str
+    threadId: str
+    labelIds: List[str]
+    snippet: str
+    payload: MessagePart
+    sizeEstimate: int
+    historyId: str
+    internalDate: str
+
+
+def get_service() -> Resource | None:
     try:
         creds = None
         if os.path.exists(TOKEN):
