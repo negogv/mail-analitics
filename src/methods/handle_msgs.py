@@ -2,15 +2,11 @@ import re
 import os
 import json
 import base64
-
 from rich import print
 from icecream import ic
 from typing import Tuple, Union
-# from negogv_log import log_exception
-# from googleapiclient.discovery import Resource
-# from googleapiclient.errors import HttpError
 
-import base as b
+from src import base as b
 
 
 def deserialize_msg(msg_path: str) -> b.Message:

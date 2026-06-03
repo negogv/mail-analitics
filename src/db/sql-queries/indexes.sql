@@ -1,0 +1,1 @@
+CREATE INDEX idx_messages_payload ON emails USING GIN (payload);

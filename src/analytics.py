@@ -3,24 +3,16 @@ from typing import List
 from icecream import ic
 from rich.table import Table
 from rich.console import Console
-from datetime import datetime, timezone
 from googleapiclient.discovery import Resource
 
-from .db.queries import save_to_inbox, save_message
-from base import CURRENT_USER, SAVETO_PATH
-from methods.handle_msgs import GmailMessage
-from methods.request_api import get_inbox_list, get_msg
+from src.db.queries import save_message
+from src.methods.handle_msgs import GmailMessage
+from src.methods.request_api import get_inbox_list, get_msg
 
 
 def show_inbox(service: Resource, num_days: int = 7, inbox: List[str] | None = None):
-    from tmp.tmp import inbox
-
     if not inbox:
         inbox = get_inbox_list(service, num_days)
-
-        now = datetime.now(timezone.utc)
-        for id in inbox:
-            save_to_inbox(now, id)
 
     with open("/home/negogv/Dev/mail-analitics/InboxIds.txt", "w", encoding="UTF-8") as file:
         file.write("\n".join(inbox))

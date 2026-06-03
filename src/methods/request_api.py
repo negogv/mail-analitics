@@ -1,6 +1,6 @@
 from rich import print
 from icecream import ic
-from typing import List, Union
+from typing import Union
 from negogv_log import log_exception
 from pydantic import ValidationError
 from googleapiclient.discovery import Resource
@@ -9,8 +9,7 @@ import base as b
 from db.queries import save_msg_ids
 
 
-def get_inbox_list(service: Resource, num_days: int) -> bool:
-    # all_msg_ids = []
+async def retrieve_inbox_list(service: Resource, num_days: int = 30) -> bool:
     page_token = None
 
     # go thru inbox until end(number of days)
@@ -24,11 +23,8 @@ def get_inbox_list(service: Resource, num_days: int) -> bool:
             )
 
             messages = results.get("messages", [])
-            # ids = []
             for msg in messages:
-                # ids.append(msg["id"])
                 save_msg_ids(msg["id"], ["INBOX"])
-            # all_msg_ids.extend(ids)
 
             page_token = results.get("nextPageToken")
 
@@ -36,7 +32,6 @@ def get_inbox_list(service: Resource, num_days: int) -> bool:
                 break
 
         b.lg.info(f"Updated INBOX messages for user '{b.CURRENT_USER}'")
-        # return all_msg_ids
         return True
     except Exception as e:
         b.lg.error(f"An error occurred while updating INBOX messages for user '{b.CURRENT_USER}'")
@@ -45,10 +40,8 @@ def get_inbox_list(service: Resource, num_days: int) -> bool:
 
 
 def update_sent_msgs(service: Resource, num_days: int) -> bool:
-    # all_msg_ids = []
     page_token = None
 
-    # go thru inbox until end(number of days)
     try:
         while True:
             results = (
@@ -56,34 +49,20 @@ def update_sent_msgs(service: Resource, num_days: int) -> bool:
             )
 
             messages = results.get("messages", [])
-            # ids = []
             for msg in messages:
-                # ids.append(msg["id"])
                 save_msg_ids(msg["id"], ["SENT"])
-            # all_msg_ids.extend(ids)
 
             page_token = results.get("nextPageToken")
 
             if not page_token:
                 break
 
-        # b.lg.info(f"Total messages found in SENT: {len(all_msg_ids)}")
         b.lg.info(f"Updated sent messages for user '{b.CURRENT_USER}'")
-        # return all_msg_ids
         return True
     except Exception as e:
         b.lg.error(f"An error occurred while updating sent messages for user '{b.CURRENT_USER}'")
         log_exception(e)
         return False
-
-
-# def get_unread_list(service: Resource):
-#     results = service.users().messages().list(userId="me", labelIds=["UNREAD"], maxResults=50).execute()
-#     messages = results.get("messages", [])
-
-#     if not messages:
-#         print("[red]No messages found :([/red]")
-#         return
 
 
 def get_msg(service: Resource, message_id: str, save_to_file: str | bool = False) -> Union[b.Message, None]:

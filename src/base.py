@@ -1,7 +1,9 @@
 import os
+from icecream import ic
 from environs import env
 from pydantic import BaseModel
 from typing import List, Optional
+from fastapi import Header, HTTPException
 from google.oauth2.credentials import Credentials
 from negogv_log import setup_logger, log_exception
 from google.auth.transport.requests import Request
@@ -20,6 +22,29 @@ DB_URL = env.str("DB_URL")
 
 
 lg = setup_logger(LOGS)
+
+# ================================= API shit ================================
+
+
+class UserContext(BaseModel):
+    username: str
+    email: str
+
+
+async def get_user_context(
+    x_username: str = Header(..., alias="X-Username", description="The user's username"),
+) -> UserContext:
+    """
+    Dependency to extract and verify user context from headers.
+    This acts as a simple authorization middleware.
+    """
+    if not x_username:
+        raise HTTPException(status_code=401, detail="User authentication failed: X-Username header is required.")
+
+    return UserContext(username=x_username)
+
+
+# ================================= Emails ================================
 
 
 class MessageHeader(BaseModel):
@@ -57,6 +82,7 @@ def get_service() -> Resource | None:
         creds = None
         if os.path.exists(TOKEN):
             creds = Credentials.from_authorized_user_file(TOKEN, SCOPES)
+            ic(creds)
 
         if not creds or not creds.valid:
             if creds and creds.expired and creds.refresh_token:
