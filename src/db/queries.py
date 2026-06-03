@@ -5,7 +5,7 @@ from icecream import ic
 from pydantic import BaseModel
 from typing import List, Union
 from datetime import datetime, timezone
-from src.base import DB_URL, lg, log_exception, Message, CURRENT_USER
+from src.base import DB_URL, UserContext, lg, log_exception, Message, CURRENT_USER
 
 
 class EmailId(BaseModel):
@@ -17,7 +17,7 @@ class EmailId(BaseModel):
     messageId: str
 
 
-async def save_msg_ids(message_id: str, email: str, labels: list[str] = []) -> bool:
+async def save_msg_ids(message_id: str, user_context: UserContext, labels: list[str] = []) -> bool:
     """Saves a message ID and its metadata to the email_ids table."""
     created = datetime.now(timezone.utc)
     try:
@@ -33,7 +33,8 @@ async def save_msg_ids(message_id: str, email: str, labels: list[str] = []) -> b
                         email = EXCLUDED.email,
                         labels = EXCLUDED.labels;
                     """,
-                    (created, CURRENT_USER, email, labels, message_id),
+                    (created, user_context.username, user_context.email, labels, message_id),
+                    # (created, CURRENT_USER, user_context.email, labels, message_id),
                 )
         return True
     except Exception as e:
@@ -46,8 +47,8 @@ async def save_message(message: Message):
     """Saves a Message model instance to the emails table."""
     try:
         async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
-            with conn.cursor() as cur:
-                cur.execute(
+            async with conn.cursor() as cur:
+                await cur.execute(
                     """
                     INSERT INTO emails (
                         id, threadId, label_ids, snippet, payload, 
@@ -84,8 +85,8 @@ async def get_msg(message_id: str) -> Union[Message, None]:
     """Retrieves a Message model instance from the emails table by its ID."""
     try:
         async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
-            with conn.cursor() as cur:
-                cur.execute(
+            async with conn.cursor() as cur:
+                await cur.execute(
                     """
                     SELECT id, threadId, label_ids, snippet, payload, 
                            sizeEstimate, historyId, internalDate 
@@ -94,7 +95,7 @@ async def get_msg(message_id: str) -> Union[Message, None]:
                     """,
                     (message_id,),
                 )
-                row = cur.fetchone()
+                row = await cur.fetchone()
                 if row:
                     return Message(
                         id=row[0],
@@ -150,7 +151,7 @@ async def get_msg_ids(
         return
 
 
-async def get_unsubscribe_msgs(account: str, email: str = None, oldest: datetime = None) -> List[Message]:
+async def get_unsubscribe_msgs(account: str, email: str | None = None, oldest: datetime | None = None) -> List[Message]:
     """Retrieves all messages that have a header with name 'List-Unsubscribe'."""
     params = [account]
     query = """
@@ -169,7 +170,7 @@ async def get_unsubscribe_msgs(account: str, email: str = None, oldest: datetime
 
     if oldest:
         query += " AND internalDate >= %s"
-        params.append(oldest.timestamp() * 1000)
+        params.append(str(oldest.timestamp() * 1000))
 
     try:
         instances = []

@@ -3,7 +3,7 @@ from fastapi import FastAPI, Depends, Query
 from fastapi.concurrency import run_in_threadpool
 
 from src.api.routers import updateRouter
-from base import EmailResponse, get_user_context, UserContext
+from src.base import get_user_context, UserContext
 
 #! Check Obsidian to use async funcs
 
@@ -17,7 +17,7 @@ async def root():
     pass
 
 
-@app.get("/emails", response_model=List[EmailResponse])
+@app.get("/emails")
 async def get_emails(
     user: UserContext = Depends(get_user_context),
     email: Optional[str] = Query(None, description="Filter by receiver email"),

@@ -28,20 +28,20 @@ lg = setup_logger(LOGS)
 
 class UserContext(BaseModel):
     username: str
-    email: str
+    email: Optional[str] = None
 
 
 async def get_user_context(
     x_username: str = Header(..., alias="X-Username", description="The user's username"),
+    x_email: str = Header(..., alias="X-Email", description="The current email"),
 ) -> UserContext:
     """
     Dependency to extract and verify user context from headers.
     This acts as a simple authorization middleware.
     """
-    if not x_username:
-        raise HTTPException(status_code=401, detail="User authentication failed: X-Username header is required.")
-
-    return UserContext(username=x_username)
+    if not x_username or not x_email:
+        raise HTTPException(status_code=401, detail="User authentication failed: X-Username and X-Email headers are required.")
+    return UserContext(username=x_username, email=x_email)
 
 
 # ================================= Emails ================================
@@ -82,7 +82,6 @@ def get_service() -> Resource | None:
         creds = None
         if os.path.exists(TOKEN):
             creds = Credentials.from_authorized_user_file(TOKEN, SCOPES)
-            ic(creds)
 
         if not creds or not creds.valid:
             if creds and creds.expired and creds.refresh_token:
