@@ -1,50 +1,89 @@
-import json
-from typing import List, Union
-
 from rich import print
 from icecream import ic
+from typing import List, Union
 from negogv_log import log_exception
 from pydantic import ValidationError
 from googleapiclient.discovery import Resource
 
 import base as b
+from db.queries import save_msg_ids
 
 
-def get_inbox_list(service: Resource, num_days: int) -> List:
-    all_msg_ids = []
+def get_inbox_list(service: Resource, num_days: int) -> bool:
+    # all_msg_ids = []
     page_token = None
 
-    print("[blue] Fetching inbox messages from the last 7 days[/]")
+    # go thru inbox until end(number of days)
+    try:
+        while True:
+            results = (
+                service.users()
+                .messages()
+                .list(userId="me", labelIds=["INBOX"], q=f"newer_than:{num_days}d", pageToken=page_token)
+                .execute()
+            )
+
+            messages = results.get("messages", [])
+            # ids = []
+            for msg in messages:
+                # ids.append(msg["id"])
+                save_msg_ids(msg["id"], ["INBOX"])
+            # all_msg_ids.extend(ids)
+
+            page_token = results.get("nextPageToken")
+
+            if not page_token:
+                break
+
+        b.lg.info(f"Updated INBOX messages for user '{b.CURRENT_USER}'")
+        # return all_msg_ids
+        return True
+    except Exception as e:
+        b.lg.error(f"An error occurred while updating INBOX messages for user '{b.CURRENT_USER}'")
+        log_exception(e)
+        return False
+
+
+def update_sent_msgs(service: Resource, num_days: int) -> bool:
+    # all_msg_ids = []
+    page_token = None
 
     # go thru inbox until end(number of days)
-    while True:
-        results = (
-            service.users().messages().list(userId="me", labelIds=["INBOX"], q=f"newer_than:{num_days}d", pageToken=page_token).execute()
-        )
+    try:
+        while True:
+            results = (
+                service.users().messages().list(userId="me", labelIds=["SENT"], q=f"newer_than:{num_days}d", pageToken=page_token).execute()
+            )
 
-        messages = results.get("messages", [])
-        ids = []
-        for msg in messages:
-            ids.append(msg["id"])
-        all_msg_ids.extend(ids)
+            messages = results.get("messages", [])
+            # ids = []
+            for msg in messages:
+                # ids.append(msg["id"])
+                save_msg_ids(msg["id"], ["SENT"])
+            # all_msg_ids.extend(ids)
 
-        page_token = results.get("nextPageToken")
+            page_token = results.get("nextPageToken")
 
-        if not page_token:
-            break
+            if not page_token:
+                break
 
-    b.lg.info(f"Total messages found: {len(all_msg_ids)}")
-    ic(all_msg_ids)
-    return all_msg_ids
+        # b.lg.info(f"Total messages found in SENT: {len(all_msg_ids)}")
+        b.lg.info(f"Updated sent messages for user '{b.CURRENT_USER}'")
+        # return all_msg_ids
+        return True
+    except Exception as e:
+        b.lg.error(f"An error occurred while updating sent messages for user '{b.CURRENT_USER}'")
+        log_exception(e)
+        return False
 
 
-def get_unread_list(service: Resource):
-    results = service.users().messages().list(userId="me", labelIds=["UNREAD"], maxResults=50).execute()
-    messages = results.get("messages", [])
+# def get_unread_list(service: Resource):
+#     results = service.users().messages().list(userId="me", labelIds=["UNREAD"], maxResults=50).execute()
+#     messages = results.get("messages", [])
 
-    if not messages:
-        print("[red]No messages found :([/red]")
-        return
+#     if not messages:
+#         print("[red]No messages found :([/red]")
+#         return
 
 
 def get_msg(service: Resource, message_id: str, save_to_file: str | bool = False) -> Union[b.Message, None]:

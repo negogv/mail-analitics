@@ -1,6 +1,10 @@
 from base import get_service
 from analisis import show_inbox
 
+from fastapi import FastAPI
+
+app = FastAPI()
+
 
 def main():
     service = get_service()

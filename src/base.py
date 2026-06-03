@@ -16,6 +16,7 @@ LOGS = env.str("LOGS")
 CREDENTIALS = env.str("CREDENTIALS")
 SAVETO_PATH = env.str("SAVETO_PATH")
 CURRENT_USER = env.str("CURRENT_USER")
+DB_URL = env.str("DB_URL")
 
 
 lg = setup_logger(LOGS)
