@@ -8,7 +8,7 @@ from google.auth.transport.requests import Request
 from googleapiclient.discovery import build, Resource
 from google_auth_oauthlib.flow import InstalledAppFlow
 
-from src.models import UserContext
+# UserContext is imported inside functions to prevent circular import
 
 
 env.read_env()
@@ -59,11 +59,12 @@ def init_service() -> Resource | None:
 async def get_user_context(
     username: str = Header(..., alias="Manal-Username", description="The user's username"),
     email: str = Header(..., alias="Manal-Email", description="The current email"),
-) -> UserContext:
+):
     """
     Dependency to extract and verify user context from headers.
     This acts as a simple authorization middleware.
     """
+    from src.models import UserContext
     if not username or not email:
         raise HTTPException(status_code=401, detail="User authentication failed: Manal-Username and Manal-Email headers are required.")
     return UserContext(username=username, email=email)

@@ -7,8 +7,12 @@ from typing import List, Union
 from datetime import datetime, timezone
 
 from src.methods.crypt import decrypt
-from src.models import Labels, Message, EmailId
-from src.base import DB_URL, UserContext, lg, log_exception, REDIS_HOST, REDIS_PORT, REDIS_DB, PROJ_ROOT
+from src.methods.handle_msgs import GmailMessage
+from src.models import Labels, Message, EmailId, UserContext
+from src.base import DB_URL, lg, log_exception, REDIS_HOST, REDIS_PORT, REDIS_DB, PROJ_ROOT
+
+
+# &============================================ Tokens =============================================
 
 
 async def save_token(user_context: UserContext, encrypted_token: str) -> bool:
@@ -112,16 +116,17 @@ async def redis_save(key: str, value: str, expire: int | None = None) -> bool:
         return False
 
 
-async def redis_retrieve(user_context: UserContext) -> bytes | str | None:
-    """Retrieves a key-value pair to Redis."""
+async def redis_retrieve_path(user_context: UserContext) -> bytes | str | None:
     async with redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=REDIS_DB) as client:
-        return await client.get(f"token:{user_context.username}:{user_context.email}")
+        return await client.get(f"path:{user_context.username}:{user_context.email}")
 
 
 async def redis_retrieve_token(user_context: UserContext) -> bytes | str | None:
-    """Retrieves a key-value pair to Redis."""
     async with redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=REDIS_DB) as client:
         return await client.get(f"token:{user_context.username}:{user_context.email}")
+
+
+# &============================================ Messages =============================================
 
 
 async def save_msg_ids(message_id: str, user_context: UserContext, labels: list[Labels] = []) -> bool:
@@ -187,76 +192,64 @@ async def get_msg_ids(
         return
 
 
-async def save_message(message: Message):
+async def save_message(message: Message, usr_ctx: UserContext) -> Message | None:
     """Saves a Message model instance and its parsed headers/metadata to the emails table."""
     try:
-        from src.methods.handle_msgs import GmailMessage
-        from datetime import datetime, timezone
-
         gmail_msg = GmailMessage(message)
         name, email = gmail_msg.get_sender()
         subject = gmail_msg.get_subject()
+        received_email = usr_ctx.email
 
-        # Check for unsubscribe header
-        has_unsubscribe = any(
-            h.name.lower() == "list-unsubscribe"
-            for h in (message.payload.headers or [])
-        )
+        internal_date = message.internal_date or None
 
-        # Parse body character count
-        body_text = gmail_msg.get_msg_text()
-        body_char_count = len(body_text) if body_text else 0
-
-        # Convert internalDate (epoch ms) to timestamp
-        sent_at = datetime.fromtimestamp(int(message.internalDate) / 1000, tz=timezone.utc)
+        additional = message.additional or {}
 
         async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
                     """
                     INSERT INTO emails (
-                        id, threadId, label_ids, snippet, payload, 
-                        sizeEstimate, historyId, internalDate,
-                        sender_email, sender_name, subject, 
-                        has_unsubscribe, body_char_count, sent_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        id, label_ids, payload, internal_date,
+                        received_email, sender_email, sender_name, subject,
+                        additional
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (id) DO UPDATE SET
-                        threadId = EXCLUDED.threadId,
                         label_ids = EXCLUDED.label_ids,
-                        snippet = EXCLUDED.snippet,
                         payload = EXCLUDED.payload,
-                        sizeEstimate = EXCLUDED.sizeEstimate,
-                        historyId = EXCLUDED.historyId,
-                        internalDate = EXCLUDED.internalDate,
+                        internal_date = EXCLUDED.internal_date,
+                        received_email = EXCLUDED.received_email,
                         sender_email = EXCLUDED.sender_email,
                         sender_name = EXCLUDED.sender_name,
                         subject = EXCLUDED.subject,
-                        has_unsubscribe = EXCLUDED.has_unsubscribe,
-                        body_char_count = EXCLUDED.body_char_count,
-                        sent_at = EXCLUDED.sent_at;
+                        additional = EXCLUDED.additional;
                     """,
                     (
                         message.id,
-                        message.threadId,
-                        message.labelIds,
-                        message.snippet,
+                        message.label_ids,
                         json.dumps(message.payload.model_dump()),
-                        message.sizeEstimate,
-                        message.historyId,
-                        message.internalDate,
+                        internal_date,
+                        received_email,
                         email,
                         name,
                         subject,
-                        has_unsubscribe,
-                        body_char_count,
-                        sent_at
+                        json.dumps(additional),
                     ),
                 )
-        return True
+
+        message.received_email = received_email
+        message.sender_email = email
+        message.sender_name = name
+        message.subject = subject
+        message.internal_date = internal_date
+        message.sent_at = internal_date
+        return message
+    except ValueError as val_err:
+        lg.error("Error, probably wrong argument given to GmailMessage")
+        log_exception(val_err)
     except Exception as e:
         lg.error(f"Error saving message {message.id}: {e}")
         log_exception(e)
-        return False
+        return None
 
 
 async def get_msg(message_id: str) -> Union[Message, None]:
@@ -266,8 +259,9 @@ async def get_msg(message_id: str) -> Union[Message, None]:
             async with conn.cursor() as cur:
                 await cur.execute(
                     """
-                    SELECT id, threadId, label_ids, snippet, payload, 
-                           sizeEstimate, historyId, internalDate 
+                    SELECT id, label_ids, payload, internal_date, 
+                           received_email, sender_email, sender_name, subject, 
+                           additional
                     FROM emails 
                     WHERE id = %s
                     """,
@@ -275,16 +269,18 @@ async def get_msg(message_id: str) -> Union[Message, None]:
                 )
                 row = await cur.fetchone()
                 if row:
-                    return Message(
+                    msg = Message(
                         id=row[0],
-                        threadId=row[1],
-                        labelIds=row[2],
-                        snippet=row[3],
-                        payload=row[4],  # psycopg 3 automatically deserializes JSONB to dict
-                        sizeEstimate=row[5],
-                        historyId=row[6],
-                        internalDate=row[7],
+                        label_ids=row[1],
+                        payload=row[2],  # psycopg 3 automatically deserializes JSONB to dict
+                        internal_date=row[3],
+                        received_email=row[4],
+                        sender_email=row[5],
+                        sender_name=row[6],
+                        subject=row[7],
+                        additional=row[8],
                     )
+                    return msg
     except Exception as e:
         lg.error(f"Error retrieving message {message_id}: {e}")
         log_exception(e)
@@ -292,27 +288,28 @@ async def get_msg(message_id: str) -> Union[Message, None]:
 
 
 async def get_unsubscribe_msgs(account: str, email: str | None = None, oldest: datetime | None = None) -> List[Message]:
+    # TODO
     """Retrieves all messages that have a header with name 'List-Unsubscribe'."""
-    # TODO: Get all the ids from this user from email_ids table and then use them in query here
-
     params = [account]
     query = """
-    SELECT id, threadId, label_ids, snippet, payload,
-           sizeEstimate, historyId, internalDate
-    FROM emails
-    WHERE account = %s AND EXISTS (
-        SELECT 1 FROM jsonb_array_elements(payload->'headers') h
-        WHERE h->>'name' = 'List-Unsubscribe'
+    SELECT e.id, e.label_ids, e.payload, e.internal_date,
+           e.received_email, e.sender_email, e.sender_name, e.subject,
+           e.additional
+    FROM emails e
+    JOIN email_ids id ON e.id = id.messageId
+    WHERE id.account = %s AND EXISTS (
+        SELECT 1 FROM jsonb_array_elements(e.payload->'headers') h
+        WHERE LOWER(h->>'name') = 'list-unsubscribe'
     )
     """
 
     if email:
-        query += " AND email = %s"
+        query += " AND id.email = %s"
         params.append(email)
 
     if oldest:
-        query += " AND internalDate >= %s"
-        params.append(str(oldest.timestamp() * 1000))
+        query += " AND e.internal_date >= %s"
+        params.append(str(oldest))
 
     try:
         instances = []
@@ -321,9 +318,77 @@ async def get_unsubscribe_msgs(account: str, email: str | None = None, oldest: d
                 await cur.execute(query, params)
                 rows = await cur.fetchall()
                 for row in rows:
-                    instances.append(Message(**row))
+                    instances.append(
+                        Message(
+                            id=row["id"],
+                            label_ids=row["label_ids"],
+                            payload=row["payload"],
+                            internal_date=row["internal_date"],
+                            received_email=row["received_email"],
+                            sender_email=row["sender_email"],
+                            sender_name=row["sender_name"],
+                            subject=row["subject"],
+                            additional=row["additional"],
+                        )
+                    )
         return instances
     except Exception as e:
         lg.error("Error fetching unsubscribe messages")
+        log_exception(e)
+        return []
+
+
+async def get_user_emails(
+    username: str,
+    email: str | None = None,
+    sender_email: str | None = None,
+    sender_name: str | None = None,
+    label: str | None = None,
+    from_date: datetime | None = None,
+    to_date: datetime | None = None,
+    limit: int = 50,
+) -> List[dict]:
+    """Retrieves emails matching various filter conditions for a specific account."""
+    query = "SELECT id, label_ids, internal_date, received_email, sender_email, subject, additional FROM emails WHERE id IS NOT NULL"
+    params = []
+
+    if email:
+        query += " AND received_email = %s"
+        params.append(email)
+
+    if sender_email:
+        query += " AND sender_email = %s"
+        params.extend(sender_email)
+
+    if sender_name:
+        query += " AND sender_name = %s"
+        params.extend(sender_name)
+
+    if label:
+        query += " AND %s = ANY(label_ids)"
+        params.append(label)
+
+    if from_date:
+        query += " AND internal_date >= %s"
+        params.append(from_date)
+
+    if to_date:
+        query += " AND internal_date <= %s"
+        params.append(to_date)
+
+    query += " ORDER BY internal_date DESC LIMIT %s"
+    params.append(limit)
+
+    instances = []
+    try:
+        async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
+            async with conn.cursor(row_factory=psycopg.rows.dict_row) as cur:
+                await cur.execute(query, params)
+                rows = await cur.fetchall()
+                for row in rows:
+                    instances.append(row)
+        return instances
+    except Exception as e:
+        lg.error(f"Error fetching emails for account {username}")
         log_exception(e)
         return []

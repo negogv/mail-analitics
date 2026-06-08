@@ -1,3 +1,5 @@
+import asyncio
+import threading
 from http import HTTPStatus
 from typing import Optional
 from negogv_log import log_exception
@@ -6,9 +8,10 @@ from googleapiclient.discovery import Resource
 from fastapi import Depends, APIRouter, Query, Request, BackgroundTasks
 
 
+from src.models import UserContext
+from src.base import get_service, get_user_context, lg
 from src.db.queries import get_token, check_token_exists
-from src.methods.request_api import update_msgs_list, get_gtoken, sync_unsynced_details
-from src.base import get_service, get_user_context, lg, UserContext
+from src.methods.request_api import update_msgs_list, get_gtoken, sync_unsynced_details, retrieve_msg_list
 
 # &============================================ Update emails_ids table =============================================
 
@@ -25,9 +28,11 @@ async def update_inbox(
 ) -> JSONResponse:
     # TODO: Auth
     try:
-        success = await update_msgs_list(service, user_context, ["INBOX"], days or 30)
+        success = await update_msgs_list(service, user_context, ["INBOX"], days or 30)  # updated email_ids
         if success[0]:
-            background_tasks.add_task(sync_unsynced_details, service, user_context)
+            await retrieve_msg_list(service, success[1], user_context)
+            #! await sync_unsynced_details(service, user_context)  # updating emails
+            #! background_tasks.add_task(sync_unsynced_details, service, user_context)  # updating emails
             return JSONResponse({"message": "Successfully updated inbox emails!", "numOfMsgs": success[1]}, status_code=HTTPStatus.OK)
         return JSONResponse({"message": "Unknown error occurred", "numOfMsgs": success[1]}, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
     except Exception as e:

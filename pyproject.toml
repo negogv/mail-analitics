@@ -19,6 +19,7 @@ dependencies = [
     "python-jose>=3.5.0",
     "python-multipart>=0.0.9",
     "redis>=8.0.0",
+    "rich>=15.0.0",
     "uvicorn>=0.48.0",
 ]
 [tool.ruff.lint]

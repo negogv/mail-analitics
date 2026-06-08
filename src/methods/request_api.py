@@ -1,15 +1,20 @@
+import asyncio
+import threading
 from rich import print
 from negogv_log import log_exception
 from pydantic import ValidationError
 from typing import List, Tuple, Union
 from googleapiclient.discovery import Resource
+from concurrent.futures import ThreadPoolExecutor
 from google_auth_oauthlib.flow import InstalledAppFlow
 
+from src.base import lg, SCOPES
 from src.methods.crypt import encrypt
-from src.models import Message, Labels
-from src.db.queries import save_msg_ids
-from src.base import UserContext, lg, SCOPES
-from src.db.queries import save_token, redis_save
+from src.models import Message, Labels, UserContext
+from src.db.queries import save_token, redis_save, save_msg_ids, save_message
+
+# Shared executor to limit the number of concurrent threads
+SAVE_MSG_EXECUTOR = ThreadPoolExecutor(max_workers=5)
 
 
 async def get_gtoken(user_context: UserContext) -> Tuple[bool, bool]:
@@ -26,11 +31,13 @@ async def get_gtoken(user_context: UserContext) -> Tuple[bool, bool]:
     return await save_token(user_context, encrypted_token), await redis_save(redis_key, encrypted_token)
 
 
-async def update_msgs_list(service: Resource, user_context: UserContext, labels: List[Labels], num_days: int = 30) -> Tuple[bool, int]:
+async def update_msgs_list(
+    service: Resource, user_context: UserContext, labels: List[Labels], num_days: int = 30
+) -> Tuple[bool, List[str]]:
     page_token = None
 
     # go thru inbox until end(number of days)
-    i = 0  # count all retrieved msgs
+    msg_ids = []  # count all retrieved msgs
     try:
         while True:
             results = (
@@ -43,7 +50,7 @@ async def update_msgs_list(service: Resource, user_context: UserContext, labels:
             messages = results.get("messages", [])
             for msg in messages:
                 await save_msg_ids(msg["id"], user_context, labels)
-                i += 1
+                msg_ids.append(msg.get("id"))
 
             page_token = results.get("nextPageToken")
 
@@ -51,14 +58,14 @@ async def update_msgs_list(service: Resource, user_context: UserContext, labels:
                 break
 
         lg.info(f"Updated INBOX messages for user '{user_context.username}'")
-        return True, i
+        return True, msg_ids
     except Exception as e:
         lg.error(f"An error occurred while updating INBOX messages for user '{user_context.username}'")
         log_exception(e)
-        return (False, i)
+        return (False, msg_ids)
 
 
-def get_msg(service: Resource, message_id: str, save_to_file: str | bool = False) -> Union[Message, None]:
+async def get_msg(service: Resource, message_id: str, uctx: UserContext) -> Union[Message, None]:
     """
     Args:
         message_id (str): message id from service.users.messages.list
@@ -67,13 +74,13 @@ def get_msg(service: Resource, message_id: str, save_to_file: str | bool = False
 
     message = service.users().messages().get(userId="me", id=message_id, format="full").execute()  # type: ignore
 
-    if save_to_file:
-        with open(save_to_file, "w") as f:
-            f.write(str(message))
-
     msg_inst = None
     try:
         msg_inst = Message(**message)
+
+        await save_message(msg_inst, usr_ctx=uctx)
+        #! threading.Thread(target=lambda: asyncio.run(save_message(msg_inst, usr_ctx=uctx))).start()
+        #! SAVE_MSG_EXECUTOR.submit(lambda: asyncio.run(save_message(msg_inst, usr_ctx=uctx)))
     except ValidationError as val_err:
         lg.error("Failed to validate Message payload")
         lg.debug(f"{message['id']}")
@@ -86,20 +93,28 @@ def get_msg(service: Resource, message_id: str, save_to_file: str | bool = False
     return msg_inst
 
 
-async def sync_unsynced_details(service: Resource, user_context: UserContext):
-    """
-    Finds all email IDs that exist in email_ids but lack detailed data in emails,
-    then fetches and saves them.
-    """
-    from src.db.queries import save_message
-    from src.base import DB_URL
-    import psycopg
+async def retrieve_msg_list(service: Resource, msg_ids: List[str], uctx: UserContext):
+    try:
+        for id in msg_ids:
+            await get_msg(service, id, uctx)
+    except Exception as exc:
+        lg.error("Error on retrieving big list om msgs")
+        log_exception(exc)
+        return None
 
-    # 1. Fetch message IDs lacking detailed entries
+
+async def sync_unsynced_details(service: Resource, user_context: UserContext):
+    import psycopg
+    from src.base import DB_URL
+
     query = """
-        SELECT messageId FROM email_ids 
-        LEFT JOIN emails ON email_ids.messageId = emails.id 
-        WHERE email_ids.account = %s AND email_ids.email = %s AND emails.id IS NULL;
+        SELECT messageid 
+        FROM email_ids eid
+        WHERE NOT EXISTS (
+            SELECT 1
+            FROM emails em
+            WHERE eid.messageId = em.id
+        );
     """
 
     missing_ids = []
@@ -113,12 +128,7 @@ async def sync_unsynced_details(service: Resource, user_context: UserContext):
         lg.error(f"Failed to query missing message IDs: {e}")
         return
 
-    # 2. Fetch full payload from Gmail API and save it
     lg.info(f"Background task: syncing details for {len(missing_ids)} emails...")
     for msg_id in missing_ids:
-        try:
-            msg_obj = get_msg(service, msg_id)
-            if msg_obj:
-                await save_message(msg_obj)
-        except Exception as e:
-            lg.error(f"Failed to sync details for message {msg_id}: {e}")
+        await get_msg(service, msg_id, user_context)
+        return True

@@ -1,6 +1,4 @@
-import os
 import re
-import json
 import base64
 from typing import List, Tuple, Union
 
@@ -8,26 +6,11 @@ from src.base import lg
 from src.models import Message, MessagePart
 
 
-def deserialize_msg(msg_path: str) -> Message:
-    """Deserializes a JSON message file into a Message model instance."""
-    with open(msg_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    return Message(**data)
-
-
 class GmailMessage:
-    def __init__(self, message: Union[str, Message]):
-        if isinstance(message, str):
-            if not os.path.exists(message):
-                lg.error(f"Path for the message does not exist: {message}")
-                self.msg = None
-            else:
-                self.msg = deserialize_msg(message)
-        elif isinstance(message, Message):
-            self.msg = message
-        else:
-            lg.error("Invalid message type provided to GmailMessage")
-            self.msg = None
+    def __init__(self, message: Message):
+        self.msg = message
+        if not self.msg or not isinstance(self.msg, Message):
+            raise ValueError("Expected message: Message, but got something else")
 
     def get_sender(self) -> Tuple[str, str]:
         """Returns a tuple (name, email) of the sender."""
@@ -36,7 +19,7 @@ class GmailMessage:
 
         sender_header = next((item for item in self.msg.payload.headers if item.name == "From"), None)
         if not sender_header:
-            lg.error("No sender header ('From') found in the message")
+            # lg.error("No sender header ('From') found in the message")
             return ("Unknown", "unknown")
 
         sender = sender_header.value
@@ -65,7 +48,7 @@ class GmailMessage:
         return subject_header.value
 
     def get_date(self) -> str:
-        """Returns the raw date string from headers."""
+        """Returns the raw date string from headers. Probably receiving date.."""
         if not self.msg or not self.msg.payload or not self.msg.payload.headers:
             return "Unknown"
 
@@ -92,6 +75,15 @@ class GmailMessage:
             return res[0] if res else ""
 
         return ""
+
+    def get_unsubscribe(self) -> str:
+        if not self.msg.payload or not self.msg.payload.headers:
+            return "Error"
+        date_header = next((item for item in self.msg.payload.headers if item.name == "List-Unsubscribe"), None)
+        if not date_header:
+            lg.debug(f"No date header found in message ID: {self.msg.id}")
+            return "Unknown"
+        return date_header.value
 
     @staticmethod
     def parse_text(parts: List[MessagePart]) -> Union[Tuple[str, str], None]:
