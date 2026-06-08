@@ -16,7 +16,14 @@ CREATE TABLE IF NOT EXISTS
         payload JSONB NOT NULL,
         sizeEstimate INTEGER NOT NULL,
         historyId TEXT NOT NULL,
-        internalDate TEXT NOT NULL
+        internalDate TEXT NOT NULL,
+        -- additional
+        sender_email TEXT,
+        sender_name TEXT,
+        subject TEXT,
+        has_unsubscribe BOOLEAN DEFAULT FALSE,
+        body_char_count INTEGER DEFAULT 0,
+        sent_at TIMESTAMP
     );
 
 CREATE TABLE IF NOT EXISTS
@@ -24,7 +31,7 @@ CREATE TABLE IF NOT EXISTS
         id SERIAL PRIMARY KEY,
         username TEXT NOT NULL,
         email TEXT NOT NULL,
-        token TEXT NOT NULL
+        token_json TEXT NOT NULL
     );
 
 CREATE TABLE IF NOT EXISTS

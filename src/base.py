@@ -1,5 +1,4 @@
 import os
-from icecream import ic
 from environs import env
 from http import HTTPStatus
 from fastapi import Header, HTTPException

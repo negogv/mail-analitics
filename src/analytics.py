@@ -1,6 +1,5 @@
 from typing import List
 
-from icecream import ic
 from rich.table import Table
 from rich.console import Console
 from googleapiclient.discovery import Resource

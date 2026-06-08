@@ -1,5 +1,4 @@
 from rich import print
-from icecream import ic
 from negogv_log import log_exception
 from pydantic import ValidationError
 from typing import List, Tuple, Union
@@ -85,3 +84,41 @@ def get_msg(service: Resource, message_id: str, save_to_file: str | bool = False
         log_exception(exc)
 
     return msg_inst
+
+
+async def sync_unsynced_details(service: Resource, user_context: UserContext):
+    """
+    Finds all email IDs that exist in email_ids but lack detailed data in emails,
+    then fetches and saves them.
+    """
+    from src.db.queries import save_message
+    from src.base import DB_URL
+    import psycopg
+
+    # 1. Fetch message IDs lacking detailed entries
+    query = """
+        SELECT messageId FROM email_ids 
+        LEFT JOIN emails ON email_ids.messageId = emails.id 
+        WHERE email_ids.account = %s AND email_ids.email = %s AND emails.id IS NULL;
+    """
+
+    missing_ids = []
+    try:
+        async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(query, (user_context.username, user_context.email))
+                rows = await cur.fetchall()
+                missing_ids = [row[0] for row in rows]
+    except Exception as e:
+        lg.error(f"Failed to query missing message IDs: {e}")
+        return
+
+    # 2. Fetch full payload from Gmail API and save it
+    lg.info(f"Background task: syncing details for {len(missing_ids)} emails...")
+    for msg_id in missing_ids:
+        try:
+            msg_obj = get_msg(service, msg_id)
+            if msg_obj:
+                await save_message(msg_obj)
+        except Exception as e:
+            lg.error(f"Failed to sync details for message {msg_id}: {e}")

@@ -2,7 +2,6 @@ import os
 import json
 import psycopg
 import psycopg.rows
-from icecream import ic
 import redis.asyncio as redis
 from typing import List, Union
 from datetime import datetime, timezone
@@ -189,16 +188,38 @@ async def get_msg_ids(
 
 
 async def save_message(message: Message):
-    """Saves a Message model instance to the emails table."""
+    """Saves a Message model instance and its parsed headers/metadata to the emails table."""
     try:
+        from src.methods.handle_msgs import GmailMessage
+        from datetime import datetime, timezone
+
+        gmail_msg = GmailMessage(message)
+        name, email = gmail_msg.get_sender()
+        subject = gmail_msg.get_subject()
+
+        # Check for unsubscribe header
+        has_unsubscribe = any(
+            h.name.lower() == "list-unsubscribe"
+            for h in (message.payload.headers or [])
+        )
+
+        # Parse body character count
+        body_text = gmail_msg.get_msg_text()
+        body_char_count = len(body_text) if body_text else 0
+
+        # Convert internalDate (epoch ms) to timestamp
+        sent_at = datetime.fromtimestamp(int(message.internalDate) / 1000, tz=timezone.utc)
+
         async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
                     """
                     INSERT INTO emails (
                         id, threadId, label_ids, snippet, payload, 
-                        sizeEstimate, historyId, internalDate
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                        sizeEstimate, historyId, internalDate,
+                        sender_email, sender_name, subject, 
+                        has_unsubscribe, body_char_count, sent_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (id) DO UPDATE SET
                         threadId = EXCLUDED.threadId,
                         label_ids = EXCLUDED.label_ids,
@@ -206,7 +227,13 @@ async def save_message(message: Message):
                         payload = EXCLUDED.payload,
                         sizeEstimate = EXCLUDED.sizeEstimate,
                         historyId = EXCLUDED.historyId,
-                        internalDate = EXCLUDED.internalDate;
+                        internalDate = EXCLUDED.internalDate,
+                        sender_email = EXCLUDED.sender_email,
+                        sender_name = EXCLUDED.sender_name,
+                        subject = EXCLUDED.subject,
+                        has_unsubscribe = EXCLUDED.has_unsubscribe,
+                        body_char_count = EXCLUDED.body_char_count,
+                        sent_at = EXCLUDED.sent_at;
                     """,
                     (
                         message.id,
@@ -217,6 +244,12 @@ async def save_message(message: Message):
                         message.sizeEstimate,
                         message.historyId,
                         message.internalDate,
+                        email,
+                        name,
+                        subject,
+                        has_unsubscribe,
+                        body_char_count,
+                        sent_at
                     ),
                 )
         return True
@@ -260,6 +293,8 @@ async def get_msg(message_id: str) -> Union[Message, None]:
 
 async def get_unsubscribe_msgs(account: str, email: str | None = None, oldest: datetime | None = None) -> List[Message]:
     """Retrieves all messages that have a header with name 'List-Unsubscribe'."""
+    # TODO: Get all the ids from this user from email_ids table and then use them in query here
+
     params = [account]
     query = """
     SELECT id, threadId, label_ids, snippet, payload,
