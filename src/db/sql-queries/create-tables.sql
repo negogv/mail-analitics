@@ -1,4 +1,4 @@
-CREATE TABLE
+CREATE TABLE IF NOT EXISTS
     email_ids (
         created TIMESTAMP NOT NULL,
         account TEXT NOT NULL, -- what person
@@ -7,7 +7,7 @@ CREATE TABLE
         messageId TEXT PRIMARY KEY
     );
 
-CREATE TABLE
+CREATE TABLE IF NOT EXISTS
     emails (
         id TEXT PRIMARY KEY REFERENCES email_ids (messageId) ON DELETE CASCADE,
         threadId TEXT NOT NULL,
@@ -18,3 +18,14 @@ CREATE TABLE
         historyId TEXT NOT NULL,
         internalDate TEXT NOT NULL
     );
+
+CREATE TABLE IF NOT EXISTS
+    tokens (
+        id SERIAL PRIMARY KEY,
+        username TEXT NOT NULL,
+        email TEXT NOT NULL,
+        token TEXT NOT NULL
+    );
+
+CREATE TABLE IF NOT EXISTS
+    users (username TEXT PRIMARY KEY, api_key TEXT NOT NULL);

@@ -1,30 +1,33 @@
 from rich import print
 from icecream import ic
-from typing import Union
 from negogv_log import log_exception
 from pydantic import ValidationError
+from typing import List, Tuple, Union
 from googleapiclient.discovery import Resource
 
+from src.base import UserContext, lg
+from src.models import Message, Labels
 from src.db.queries import save_msg_ids
-from src.base import UserContext, lg, Message
 
 
-async def retrieve_inbox_list(service: Resource, user_context: UserContext, num_days: int = 30) -> bool:
+async def update_msgs_list(service: Resource, user_context: UserContext, labels: List[Labels], num_days: int = 30) -> Tuple[bool, int]:
     page_token = None
 
     # go thru inbox until end(number of days)
+    i = 0  # count all retrieved msgs
     try:
         while True:
             results = (
                 service.users()  # type: ignore
                 .messages()
-                .list(userId="me", labelIds=["INBOX"], q=f"newer_than:{num_days}d", pageToken=page_token)
+                .list(userId="me", labelIds=labels, q=f"newer_than:{num_days}d", pageToken=page_token)
                 .execute()
             )
 
             messages = results.get("messages", [])
             for msg in messages:
-                await save_msg_ids(msg["id"], user_context, ["INBOX"])
+                await save_msg_ids(msg["id"], user_context, labels)
+                i += 1
 
             page_token = results.get("nextPageToken")
 
@@ -32,37 +35,71 @@ async def retrieve_inbox_list(service: Resource, user_context: UserContext, num_
                 break
 
         lg.info(f"Updated INBOX messages for user '{user_context.username}'")
-        return True
+        return True, i
     except Exception as e:
         lg.error(f"An error occurred while updating INBOX messages for user '{user_context.username}'")
         log_exception(e)
-        return False
+        return (False, i)
 
 
-async def update_sent_msgs(service: Resource, user_context: UserContext, num_days: int = 30) -> bool:
-    page_token = None
+# fold
+# async def retrieve_inbox_list(service: Resource, user_context: UserContext, num_days: int = 30) -> Tuple[bool, int]:
+#     page_token = None
 
-    try:
-        while True:
-            results = (
-                service.users().messages().list(userId="me", labelIds=["SENT"], q=f"newer_than:{num_days}d", pageToken=page_token).execute()  # type: ignore
-            )
+#     # go thru inbox until end(number of days)
+#     i = 0  # count all retrieved msgs
+#     try:
+#         while True:
+#             results = (
+#                 service.users()  # type: ignore
+#                 .messages()
+#                 .list(userId="me", labelIds=["INBOX"], q=f"newer_than:{num_days}d", pageToken=page_token)
+#                 .execute()
+#             )
 
-            messages = results.get("messages", [])
-            for msg in messages:
-                await save_msg_ids(message_id=msg["id"], user_context=user_context, labels=["SENT"])
+#             messages = results.get("messages", [])
+#             for msg in messages:
+#                 await save_msg_ids(msg["id"], user_context, ["INBOX"])
+#                 i += 1
 
-            page_token = results.get("nextPageToken")
+#             page_token = results.get("nextPageToken")
 
-            if not page_token:
-                break
+#             if not page_token:
+#                 break
 
-        lg.info(f"Updated sent messages for user '{user_context.username}'")
-        return True
-    except Exception as e:
-        lg.error(f"An error occurred while updating sent messages for user '{user_context.username}'")
-        log_exception(e)
-        return False
+#         lg.info(f"Updated INBOX messages for user '{user_context.username}'")
+#         return True, i
+#     except Exception as e:
+#         lg.error(f"An error occurred while updating INBOX messages for user '{user_context.username}'")
+#         log_exception(e)
+#         return (False, i)
+
+
+# async def update_sent_msgs(service: Resource, user_context: UserContext, num_days: int = 30) -> bool:
+#     page_token = None
+
+#     try:
+#         while True:
+#             results = (
+#                 service.users().messages().list(userId="me", labelIds=["SENT"], q=f"newer_than:{num_days}d", pageToken=page_token).execute()  # type: ignore
+#             )
+
+#             messages = results.get("messages", [])
+#             for msg in messages:
+#                 await save_msg_ids(message_id=msg["id"], user_context=user_context, labels=["SENT"])
+
+#             page_token = results.get("nextPageToken")
+
+#             if not page_token:
+#                 break
+
+#         lg.info(f"Updated sent messages for user '{user_context.username}'")
+#         return True
+#     except Exception as e:
+#         lg.error(f"An error occurred while updating sent messages for user '{user_context.username}'")
+#         log_exception(e)
+#         return False
+# /fold
 
 
 def get_msg(service: Resource, message_id: str, save_to_file: str | bool = False) -> Union[Message, None]:

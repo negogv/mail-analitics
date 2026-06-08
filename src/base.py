@@ -1,14 +1,15 @@
 import os
 from icecream import ic
 from environs import env
-from pydantic import BaseModel
-from typing import List, Optional
+from http import HTTPStatus
 from fastapi import Header, HTTPException
 from google.oauth2.credentials import Credentials
 from negogv_log import setup_logger, log_exception
 from google.auth.transport.requests import Request
 from googleapiclient.discovery import build, Resource
 from google_auth_oauthlib.flow import InstalledAppFlow
+
+from src.models import UserContext
 
 
 env.read_env()
@@ -19,65 +20,13 @@ CREDENTIALS = env.str("CREDENTIALS")
 SAVETO_PATH = env.str("SAVETO_PATH")
 CURRENT_USER = env.str("CURRENT_USER")
 DB_URL = env.str("DB_URL")
+ENCRYPTION_KEY = env.str("ENCRYPTION_KEY")
 
 
 lg = setup_logger(LOGS)
 
-# ================================= API shit ================================
 
-
-class UserContext(BaseModel):
-    username: str
-    email: Optional[str] = None
-
-
-async def get_user_context(
-    x_username: str = Header(..., alias="X-Username", description="The user's username"),
-    x_email: str = Header(..., alias="X-Email", description="The current email"),
-) -> UserContext:
-    """
-    Dependency to extract and verify user context from headers.
-    This acts as a simple authorization middleware.
-    """
-    if not x_username or not x_email:
-        raise HTTPException(status_code=401, detail="User authentication failed: X-Username and X-Email headers are required.")
-    return UserContext(username=x_username, email=x_email)
-
-
-# ================================= Emails ================================
-
-
-class MessageHeader(BaseModel):
-    name: str
-    value: str
-
-
-class MessageBody(BaseModel):
-    size: int
-    data: Optional[str] = None
-
-
-class MessagePart(BaseModel):
-    partId: str
-    mimeType: str
-    filename: Optional[str]
-    headers: Optional[List[MessageHeader]] = None
-    body: MessageBody
-    parts: Optional[List["MessagePart"]] = None
-
-
-class Message(BaseModel):
-    id: str
-    threadId: str
-    labelIds: List[str]
-    snippet: str
-    payload: MessagePart
-    sizeEstimate: int
-    historyId: str
-    internalDate: str
-
-
-def get_service() -> Resource | None:
+def init_service() -> Resource | None:
     try:
         creds = None
         if os.path.exists(TOKEN):
@@ -96,6 +45,31 @@ def get_service() -> Resource | None:
 
         return service
     except Exception as error:
-        lg.error("An error occurred on get_service:")
+        lg.error("An error occurred on init_service:")
         log_exception(error)
         return None
+
+
+# ============================================ Dependencies =============================================
+
+
+async def get_user_context(
+    username: str = Header(..., alias="Manal-Username", description="The user's username"),
+    email: str = Header(..., alias="Manal-Email", description="The current email"),
+) -> UserContext:
+    """
+    Dependency to extract and verify user context from headers.
+    This acts as a simple authorization middleware.
+    """
+    if not username or not email:
+        raise HTTPException(status_code=401, detail="User authentication failed: Manal-Username and Manal-Email headers are required.")
+    return UserContext(username=username, email=email)
+
+
+async def get_service() -> Resource:
+    service = init_service()
+    if not service:
+        raise HTTPException(
+            status_code=HTTPStatus.UNAUTHORIZED, detail="The user with given username and email doesn't exist in our system"
+        )
+    return service

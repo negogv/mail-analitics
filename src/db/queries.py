@@ -2,22 +2,31 @@ import json
 import psycopg
 import psycopg.rows
 from icecream import ic
-from pydantic import BaseModel
 from typing import List, Union
 from datetime import datetime, timezone
-from src.base import DB_URL, UserContext, lg, log_exception, Message, CURRENT_USER
+
+from src.models import Labels, Message, EmailId
+from src.base import DB_URL, UserContext, lg, log_exception
 
 
-class EmailId(BaseModel):
-    id: int
-    created: datetime
-    account: str
-    email: str
-    labels: List[str]
-    messageId: str
+async def save_token(user_context: UserContext, encrypted_token: str) -> bool:
+    try:
+        async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    INSERT INTO tokens (username, email, token) VALUES (%s, %s, %s);
+                    """,
+                    (user_context.username, user_context.email, encrypted_token),
+                )
+        return True
+    except Exception as e:
+        lg.error(f"Error saving token for user {user_context.username}")
+        log_exception(e)
+        return False
 
 
-async def save_msg_ids(message_id: str, user_context: UserContext, labels: list[str] = []) -> bool:
+async def save_msg_ids(message_id: str, user_context: UserContext, labels: list[Labels] = []) -> bool:
     """Saves a message ID and its metadata to the email_ids table."""
     created = datetime.now(timezone.utc)
     try:
@@ -41,6 +50,44 @@ async def save_msg_ids(message_id: str, user_context: UserContext, labels: list[
         lg.error(f"Error saving to email_ids {message_id}")
         log_exception(e)
         return False
+
+
+async def get_msg_ids(
+    account: str | None = None,
+    email: str | None = None,
+    labels: List[str] | None = None,
+) -> List[dict] | None:
+    """Retrieves all rows from email_ids with optional filters for account, email, and labels."""
+    query = "SELECT * FROM email_ids"
+    params = []
+    where = []
+
+    if account:
+        where.append("account = %s")
+        params.append(account)
+    if email:
+        where.append("email = %s")
+        params.append(email)
+    if labels:
+        where.append("labels @> %s")
+        params.append(labels)
+
+    if where:
+        query += " WHERE " + " AND ".join(where)
+
+    try:
+        instances = []
+        async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
+            async with conn.cursor(row_factory=psycopg.rows.dict_row) as cur:
+                await cur.execute(query, params)
+                rows = await cur.fetchall()
+                for row in rows:
+                    instances.append(EmailId(**row))
+        return instances
+    except Exception as e:
+        lg.error("Error fetching email_ids")
+        log_exception(e)
+        return
 
 
 async def save_message(message: Message):
@@ -111,44 +158,6 @@ async def get_msg(message_id: str) -> Union[Message, None]:
         lg.error(f"Error retrieving message {message_id}: {e}")
         log_exception(e)
     return None
-
-
-async def get_msg_ids(
-    account: str | None = None,
-    email: str | None = None,
-    labels: List[str] | None = None,
-) -> List[dict] | None:
-    """Retrieves all rows from email_ids with optional filters for account, email, and labels."""
-    query = "SELECT * FROM email_ids"
-    params = []
-    where = []
-
-    if account:
-        where.append("account = %s")
-        params.append(account)
-    if email:
-        where.append("email = %s")
-        params.append(email)
-    if labels:
-        where.append("labels @> %s")
-        params.append(labels)
-
-    if where:
-        query += " WHERE " + " AND ".join(where)
-
-    try:
-        instances = []
-        async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
-            async with conn.cursor(row_factory=psycopg.rows.dict_row) as cur:
-                await cur.execute(query, params)
-                rows = await cur.fetchall()
-                for row in rows:
-                    instances.append(EmailId(**row))
-        return instances
-    except Exception as e:
-        lg.error("Error fetching email_ids")
-        log_exception(e)
-        return
 
 
 async def get_unsubscribe_msgs(account: str, email: str | None = None, oldest: datetime | None = None) -> List[Message]:
