@@ -1,5 +1,3 @@
-import asyncio
-import threading
 from rich import print
 from negogv_log import log_exception
 from pydantic import ValidationError
@@ -11,24 +9,31 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from src.base import lg, SCOPES
 from src.methods.crypt import encrypt
 from src.models import Message, Labels, UserContext
-from src.db.queries import save_token, redis_save, save_msg_ids, save_message
+from src.db.queries import save_token, redis_save, save_msg_ids, save_message, save_token_file
 
 # Shared executor to limit the number of concurrent threads
 SAVE_MSG_EXECUTOR = ThreadPoolExecutor(max_workers=5)
 
 
-async def get_gtoken(user_context: UserContext) -> Tuple[bool, bool]:
+async def create_token(user_context: UserContext) -> str:
     """
     Runs google authorization and saves new token to Postgres and Redis
 
-    Returns: Tuple[bool, bool] - where first bool is wether token was saved to Postgres and second bool is wether token was saved to Redis
+    Returns: str - filepath where the new token was saved
     """
     flow = InstalledAppFlow.from_client_secrets_file("credentials.json", SCOPES)
     dumped_token = flow.run_local_server(port=9000).to_json()
     encrypted_token = encrypt(dumped_token)
 
     redis_key = f"token:{user_context.username}:{user_context.email}"
-    return await save_token(user_context, encrypted_token), await redis_save(redis_key, encrypted_token)
+    filepath = save_token_file(user_context, encrypted_token)
+
+    if not await save_token(user_context, encrypted_token):
+        lg.warning(f"Couldn't save a new token for {user_context.username} to Postgres")
+    if not await redis_save(redis_key, encrypted_token):
+        lg.warning(f"Couldn't save a new token for {user_context.username} to Redis")
+
+    return filepath
 
 
 async def update_msgs_list(

@@ -1,5 +1,6 @@
 import os
 import json
+import shutil
 import psycopg
 import psycopg.rows
 import redis.asyncio as redis
@@ -9,7 +10,7 @@ from datetime import datetime, timezone
 from src.methods.crypt import decrypt
 from src.methods.handle_msgs import GmailMessage
 from src.models import Labels, Message, EmailId, UserContext
-from src.base import DB_URL, lg, log_exception, REDIS_HOST, REDIS_PORT, REDIS_DB, PROJ_ROOT
+from src.base import DB_URL, lg, log_exception, REDIS_HOST, REDIS_PORT, REDIS_DB, PROJ_ROOT, TOKEN
 
 
 # &============================================ Tokens =============================================
@@ -32,7 +33,7 @@ async def save_token(user_context: UserContext, encrypted_token: str) -> bool:
         return False
 
 
-async def get_token(user_context: UserContext) -> bool:
+async def retrieve_token(user_context: UserContext) -> bool:
     """
     Retrieves token from Postgres, saves it to Redis, and writes the decrypted token to token.json.
 
@@ -57,21 +58,28 @@ async def get_token(user_context: UserContext) -> bool:
         redis_key = f"token:{user_context.username}:{user_context.email}"
         await redis_save(redis_key, encrypted_token)
 
-        decrypted_token = decrypt(encrypted_token)
-
-        filepath = os.path.join(PROJ_ROOT, "current_tokens", user_context.username, "token.json")
-        os.makedirs(os.path.dirname(filepath), exist_ok=True)
-        with open(filepath, "w") as f:
-            f.write(decrypted_token)
+        filepath = save_token_file(user_context, encrypted_token)
 
         redis_path_key = f"path:{user_context.username}:{user_context.email}"
         await redis_save(redis_path_key, filepath)
+
+        set_current_token(filepath)
 
         return True
     except Exception as e:
         lg.error(f"Error retrieving and saving token for user {user_context.username}")
         log_exception(e)
         return False
+
+
+def save_token_file(uctx: UserContext, encrypted_token: str):
+    decrypted_token = decrypt(encrypted_token)
+
+    filepath = os.path.join(PROJ_ROOT, "current_tokens", uctx.username, "token.json")
+    os.makedirs(os.path.dirname(filepath), exist_ok=True)
+    with open(filepath, "w") as f:
+        f.write(decrypted_token)
+    return filepath
 
 
 async def check_token_exists(user_context: UserContext) -> bool:
@@ -124,6 +132,10 @@ async def redis_retrieve_path(user_context: UserContext) -> bytes | str | None:
 async def redis_retrieve_token(user_context: UserContext) -> bytes | str | None:
     async with redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=REDIS_DB) as client:
         return await client.get(f"token:{user_context.username}:{user_context.email}")
+
+
+def set_current_token(token_path: str):
+    shutil.move(token_path, TOKEN)
 
 
 # &============================================ Messages =============================================
@@ -358,11 +370,11 @@ async def get_user_emails(
 
     if sender_email:
         query += " AND sender_email = %s"
-        params.extend(sender_email)
+        params.append(sender_email)
 
     if sender_name:
         query += " AND sender_name = %s"
-        params.extend(sender_name)
+        params.append(sender_name)
 
     if label:
         query += " AND %s = ANY(label_ids)"

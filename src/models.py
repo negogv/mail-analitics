@@ -1,8 +1,6 @@
-from src.base import lg
-from negogv_log import log_exception
 from datetime import datetime, timezone
 from typing import Dict, List, Literal, Optional, Union
-from pydantic import BaseModel, ValidationError, Field, AliasChoices, field_validator
+from pydantic import BaseModel, Field, AliasChoices, field_validator
 
 Labels = Literal[
     "INBOX",
@@ -42,36 +40,16 @@ class MessagePart(BaseModel):
     parts: Optional[List["MessagePart"]] = None
 
 
-# class Message(BaseModel):
-#     id: str
-#     threadId: str
-#     labelIds: List[str]
-#     snippet: str
-#     payload: MessagePart
-#     sizeEstimate: int
-#     historyId: str
-#     internalDate: str
-#     # New columns
-#     sender_email: Optional[str] = None
-#     sender_name: Optional[str] = None
-#     subject: Optional[str] = None
-#     has_unsubscribe: Optional[bool] = False
-#     body_char_count: Optional[int] = 0
-#     sent_at: Optional[datetime] = None
-
-
 class Message(BaseModel):
     id: str
     label_ids: List[str] = Field(validation_alias=AliasChoices("label_ids", "labelIds"))
     payload: MessagePart
     internal_date: Optional[datetime] = Field(default=None, validation_alias=AliasChoices("internalDate", "internal_date"))
-    # New columns
     received_email: Optional[str] = None
     sender_email: str = "Unknown"
     sender_name: str = "Unknown"
     subject: str = "No Subject"
     additional: Optional[Dict] = None
-    sent_at: Optional[datetime] = None
 
     @field_validator("internal_date", mode="before")
     @classmethod
@@ -95,7 +73,7 @@ class Message(BaseModel):
 
 class UserContext(BaseModel):
     username: str
-    email: Optional[str] = None
+    email: str
 
 
 # ============================================ DB Models =============================================

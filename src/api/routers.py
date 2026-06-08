@@ -1,5 +1,4 @@
-import asyncio
-import threading
+from icecream import ic
 from http import HTTPStatus
 from typing import Optional
 from negogv_log import log_exception
@@ -10,8 +9,8 @@ from fastapi import Depends, APIRouter, Query, Request, BackgroundTasks
 
 from src.models import UserContext
 from src.base import get_service, get_user_context, lg
-from src.db.queries import get_token, check_token_exists
-from src.methods.request_api import update_msgs_list, get_gtoken, sync_unsynced_details, retrieve_msg_list
+from src.db.queries import check_token_exists, retrieve_token, set_current_token
+from src.methods.request_api import update_msgs_list, create_token, sync_unsynced_details, retrieve_msg_list
 
 # &============================================ Update emails_ids table =============================================
 
@@ -33,8 +32,10 @@ async def update_inbox(
             await retrieve_msg_list(service, success[1], user_context)
             #! await sync_unsynced_details(service, user_context)  # updating emails
             #! background_tasks.add_task(sync_unsynced_details, service, user_context)  # updating emails
-            return JSONResponse({"message": "Successfully updated inbox emails!", "numOfMsgs": success[1]}, status_code=HTTPStatus.OK)
-        return JSONResponse({"message": "Unknown error occurred", "numOfMsgs": success[1]}, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
+            return JSONResponse({"message": "Successfully updated inbox emails!", "numOfMsgs": len(success[1])}, status_code=HTTPStatus.OK)
+        return JSONResponse(
+            {"message": "Unknown error occurred", "numOfMsgs": len(success[1])}, status_code=HTTPStatus.INTERNAL_SERVER_ERROR
+        )
     except Exception as e:
         lg.error(f"Couldn't update inbox for user {user_context.username}")
         log_exception(e)
@@ -69,14 +70,13 @@ authRouter = APIRouter(prefix="/auth")
 
 @authRouter.patch("/gtoken", response_class=JSONResponse)
 async def patch_gtoken(usr_ctx: UserContext = Depends(get_user_context)):
-    if await get_token(usr_ctx):
+    if await retrieve_token(usr_ctx):
         return JSONResponse({"message": "Successfully updated your Gmail API token"}, status_code=HTTPStatus.OK)
-    google_login = await get_gtoken(usr_ctx)
-    # for tests
-    # google_login = (False, True)
-    if not google_login[1]:
-        lg.error("New created token can't be Redis")
-    if google_login[0]:
+
+    lg.info("creating new token")
+    token_path = await create_token(usr_ctx)
+    if token_path:
+        set_current_token(token_path)
         return JSONResponse({"message": "Google login is was successful, token was saved to the DB"})
     return JSONResponse({"message": "Google login has been interrupted, no token was updated"}, status_code=HTTPStatus.BAD_GATEWAY)
 
