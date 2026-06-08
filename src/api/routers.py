@@ -1,4 +1,3 @@
-import token
 from http import HTTPStatus
 from typing import Optional
 from negogv_log import log_exception
@@ -6,13 +5,11 @@ from fastapi.responses import JSONResponse
 from googleapiclient.discovery import Resource
 from fastapi.concurrency import run_in_threadpool
 from fastapi import Depends, APIRouter, Query, Request
-from google_auth_oauthlib.flow import InstalledAppFlow
 
 
-from src.db.queries import save_token
-from src.methods.security import encrypt, decrypt
-from src.methods.request_api import update_msgs_list
-from src.base import SCOPES, get_service, get_user_context, lg, UserContext
+from src.db.queries import get_token, check_token_exists
+from src.methods.request_api import update_msgs_list, get_gtoken
+from src.base import get_service, get_user_context, lg, UserContext
 
 # &============================================ Update emails_ids table =============================================
 
@@ -62,21 +59,22 @@ async def update_sent(
 authRouter = APIRouter(prefix="/auth")
 
 
-async def google_login(user_context: UserContext = Depends(get_user_context)):
-    flow = InstalledAppFlow.from_client_secrets_file("credentials.json", SCOPES)
-    # token = flow.run_local_server(port=9000)
-    dumped_token = flow.run_local_server(port=9000).to_json()
-    encrypted_token = encrypt(dumped_token)
-
-    # TODO: save to redis
-
-    if await save_token(user_context, encrypted_token):
+@authRouter.patch("/gtoken", response_class=JSONResponse)
+async def patch_gtoken(usr_ctx: UserContext = Depends(get_user_context)):
+    if await get_token(usr_ctx):
         return JSONResponse({"message": "Successfully updated your Gmail API token"}, status_code=HTTPStatus.OK)
-    return JSONResponse({"message": "Unknown error occurred"}, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
+    google_login = await get_gtoken(usr_ctx)
+    # for tests
+    # google_login = (False, True)
+    if not google_login[1]:
+        lg.error("New created token can't be Redis")
+    if google_login[0]:
+        return JSONResponse({"message": "Google login is was successful, token was saved to the DB"})
+    return JSONResponse({"message": "Google login has been interrupted, no token was updated"}, status_code=HTTPStatus.BAD_GATEWAY)
 
 
 @authRouter.get("/check", response_class=JSONResponse)
-def check_authorization(
-    user_context: UserContext = Depends(get_user_context),
-):
-    pass
+async def check_authorization(user_context: UserContext = Depends(get_user_context)):
+    if await check_token_exists(user_context):
+        return JSONResponse({"message": "Authorized"}, status_code=HTTPStatus.OK)
+    return JSONResponse({"message": "Unauthorized"}, status_code=HTTPStatus.UNAUTHORIZED)

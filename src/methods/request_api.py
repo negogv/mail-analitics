@@ -4,10 +4,27 @@ from negogv_log import log_exception
 from pydantic import ValidationError
 from typing import List, Tuple, Union
 from googleapiclient.discovery import Resource
+from google_auth_oauthlib.flow import InstalledAppFlow
 
-from src.base import UserContext, lg
+from src.methods.crypt import encrypt
 from src.models import Message, Labels
 from src.db.queries import save_msg_ids
+from src.base import UserContext, lg, SCOPES
+from src.db.queries import save_token, redis_save
+
+
+async def get_gtoken(user_context: UserContext) -> Tuple[bool, bool]:
+    """
+    Runs google authorization and saves new token to Postgres and Redis
+
+    Returns: Tuple[bool, bool] - where first bool is wether token was saved to Postgres and second bool is wether token was saved to Redis
+    """
+    flow = InstalledAppFlow.from_client_secrets_file("credentials.json", SCOPES)
+    dumped_token = flow.run_local_server(port=9000).to_json()
+    encrypted_token = encrypt(dumped_token)
+
+    redis_key = f"token:{user_context.username}:{user_context.email}"
+    return await save_token(user_context, encrypted_token), await redis_save(redis_key, encrypted_token)
 
 
 async def update_msgs_list(service: Resource, user_context: UserContext, labels: List[Labels], num_days: int = 30) -> Tuple[bool, int]:
@@ -40,66 +57,6 @@ async def update_msgs_list(service: Resource, user_context: UserContext, labels:
         lg.error(f"An error occurred while updating INBOX messages for user '{user_context.username}'")
         log_exception(e)
         return (False, i)
-
-
-# fold
-# async def retrieve_inbox_list(service: Resource, user_context: UserContext, num_days: int = 30) -> Tuple[bool, int]:
-#     page_token = None
-
-#     # go thru inbox until end(number of days)
-#     i = 0  # count all retrieved msgs
-#     try:
-#         while True:
-#             results = (
-#                 service.users()  # type: ignore
-#                 .messages()
-#                 .list(userId="me", labelIds=["INBOX"], q=f"newer_than:{num_days}d", pageToken=page_token)
-#                 .execute()
-#             )
-
-#             messages = results.get("messages", [])
-#             for msg in messages:
-#                 await save_msg_ids(msg["id"], user_context, ["INBOX"])
-#                 i += 1
-
-#             page_token = results.get("nextPageToken")
-
-#             if not page_token:
-#                 break
-
-#         lg.info(f"Updated INBOX messages for user '{user_context.username}'")
-#         return True, i
-#     except Exception as e:
-#         lg.error(f"An error occurred while updating INBOX messages for user '{user_context.username}'")
-#         log_exception(e)
-#         return (False, i)
-
-
-# async def update_sent_msgs(service: Resource, user_context: UserContext, num_days: int = 30) -> bool:
-#     page_token = None
-
-#     try:
-#         while True:
-#             results = (
-#                 service.users().messages().list(userId="me", labelIds=["SENT"], q=f"newer_than:{num_days}d", pageToken=page_token).execute()  # type: ignore
-#             )
-
-#             messages = results.get("messages", [])
-#             for msg in messages:
-#                 await save_msg_ids(message_id=msg["id"], user_context=user_context, labels=["SENT"])
-
-#             page_token = results.get("nextPageToken")
-
-#             if not page_token:
-#                 break
-
-#         lg.info(f"Updated sent messages for user '{user_context.username}'")
-#         return True
-#     except Exception as e:
-#         lg.error(f"An error occurred while updating sent messages for user '{user_context.username}'")
-#         log_exception(e)
-#         return False
-# /fold
 
 
 def get_msg(service: Resource, message_id: str, save_to_file: str | bool = False) -> Union[Message, None]:

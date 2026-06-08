@@ -1,5 +1,6 @@
-from src.base import ENCRYPTION_KEY
 from cryptography.fernet import Fernet
+
+from src.base import ENCRYPTION_KEY
 
 
 def encrypt(data: str) -> str:

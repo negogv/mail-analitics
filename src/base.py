@@ -21,6 +21,10 @@ SAVETO_PATH = env.str("SAVETO_PATH")
 CURRENT_USER = env.str("CURRENT_USER")
 DB_URL = env.str("DB_URL")
 ENCRYPTION_KEY = env.str("ENCRYPTION_KEY")
+REDIS_HOST = env.str("REDIS_HOST")
+REDIS_PORT = env.int("REDIS_PORT")
+REDIS_DB = env.str("REDIS_DB_NUM", "1")
+PROJ_ROOT = env.str("PROJ_ROOT")
 
 
 lg = setup_logger(LOGS)

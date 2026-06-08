@@ -1,12 +1,15 @@
+import os
 import json
 import psycopg
 import psycopg.rows
 from icecream import ic
+import redis.asyncio as redis
 from typing import List, Union
 from datetime import datetime, timezone
 
+from src.methods.crypt import decrypt
 from src.models import Labels, Message, EmailId
-from src.base import DB_URL, UserContext, lg, log_exception
+from src.base import DB_URL, UserContext, lg, log_exception, REDIS_HOST, REDIS_PORT, REDIS_DB, PROJ_ROOT
 
 
 async def save_token(user_context: UserContext, encrypted_token: str) -> bool:
@@ -15,7 +18,7 @@ async def save_token(user_context: UserContext, encrypted_token: str) -> bool:
             async with conn.cursor() as cur:
                 await cur.execute(
                     """
-                    INSERT INTO tokens (username, email, token) VALUES (%s, %s, %s);
+                    INSERT INTO tokens (username, email, token_json) VALUES (%s, %s, %s);
                     """,
                     (user_context.username, user_context.email, encrypted_token),
                 )
@@ -24,6 +27,102 @@ async def save_token(user_context: UserContext, encrypted_token: str) -> bool:
         lg.error(f"Error saving token for user {user_context.username}")
         log_exception(e)
         return False
+
+
+async def get_token(user_context: UserContext) -> bool:
+    """
+    Retrieves token from Postgres, saves it to Redis, and writes the decrypted token to token.json.
+
+    Returns: bool - True if token was retrieved from DB, False if not
+    """
+    try:
+        encrypted_token = None
+        async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT token_json FROM tokens WHERE username = %s AND email = %s LIMIT 1;",
+                    (user_context.username, user_context.email),
+                )
+                row = await cur.fetchone()
+                if row:
+                    encrypted_token = row[0]
+
+        if not encrypted_token:
+            return False
+
+        # Save to Redis
+        redis_key = f"token:{user_context.username}:{user_context.email}"
+        await redis_save(redis_key, encrypted_token)
+
+        decrypted_token = decrypt(encrypted_token)
+
+        filepath = os.path.join(PROJ_ROOT, "current_tokens", user_context.username, "token.json")
+        os.makedirs(os.path.dirname(filepath), exist_ok=True)
+        with open(filepath, "w") as f:
+            f.write(decrypted_token)
+
+        redis_path_key = f"path:{user_context.username}:{user_context.email}"
+        await redis_save(redis_path_key, filepath)
+
+        return True
+    except Exception as e:
+        lg.error(f"Error retrieving and saving token for user {user_context.username}")
+        log_exception(e)
+        return False
+
+
+async def check_token_exists(user_context: UserContext) -> bool:
+    """Checks if a token exists for the given user_context in both Postgres and Redis."""
+    try:
+        # Check in Postgres
+        postgres_exists = False
+        async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT EXISTS(SELECT 1 FROM tokens WHERE username = %s AND email = %s);",
+                    (user_context.username, user_context.email),
+                )
+                row = await cur.fetchone()
+                if row:
+                    postgres_exists = row[0]
+
+        if not postgres_exists:
+            return False
+
+        # Check in Redis
+        redis_key = f"token:{user_context.username}:{user_context.email}"
+        async with redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=REDIS_DB) as client:
+            redis_exists = await client.exists(redis_key)
+
+        return bool(redis_exists)
+    except Exception as e:
+        lg.error(f"Error checking token existence for user {user_context.username}")
+        log_exception(e)
+        return False
+
+
+async def redis_save(key: str, value: str, expire: int | None = None) -> bool:
+    """Saves a key-value pair to Redis."""
+    try:
+        async with redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=REDIS_DB) as client:
+            await client.set(key, value, ex=expire)
+        return True
+    except Exception as e:
+        lg.error(f"Error saving key {key} to Redis")
+        log_exception(e)
+        return False
+
+
+async def redis_retrieve(user_context: UserContext) -> bytes | str | None:
+    """Retrieves a key-value pair to Redis."""
+    async with redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=REDIS_DB) as client:
+        return await client.get(f"token:{user_context.username}:{user_context.email}")
+
+
+async def redis_retrieve_token(user_context: UserContext) -> bytes | str | None:
+    """Retrieves a key-value pair to Redis."""
+    async with redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=REDIS_DB) as client:
+        return await client.get(f"token:{user_context.username}:{user_context.email}")
 
 
 async def save_msg_ids(message_id: str, user_context: UserContext, labels: list[Labels] = []) -> bool:
@@ -43,7 +142,6 @@ async def save_msg_ids(message_id: str, user_context: UserContext, labels: list[
                         labels = EXCLUDED.labels;
                     """,
                     (created, user_context.username, user_context.email, labels, message_id),
-                    # (created, CURRENT_USER, user_context.email, labels, message_id),
                 )
         return True
     except Exception as e:
