@@ -1,8 +1,8 @@
-from typing import List
-
 import psycopg
 import numpy as np
 import pandas as pd
+from typing import List
+from environs import env
 from rich.table import Table
 from rich.console import Console
 
@@ -145,10 +145,14 @@ def print_df_as_table(df: pd.DataFrame, title: str, color: str = "magenta"):
 
 
 if __name__ == "__main__":
-    ctx = {"username": "negogv", "email": "cposhtaa@gmail.com"}
+    EMAIL_1 = env.str("EMAIL_1")
+    EMAIL_2 = env.str("EMAIL_2")
+    EMAIL_3 = env.str("EMAIL_3")
+
+    ctx = {"username": "negogv", "email": EMAIL_1}
     usr_ctx = UserContext(**ctx)
 
-    anal = Analytics(usr_ctx, ["cposhtaa@gmail.com", "crazy.danila1@gmail.com", "pochta.danila2@gmail.com"])
+    anal = Analytics(usr_ctx, [EMAIL_1, EMAIL_2, EMAIL_3])
 
     console = Console()
     console.print("\n" + "=" * 80, style="bold blue")
