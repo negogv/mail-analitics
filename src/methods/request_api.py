@@ -2,38 +2,37 @@ from rich import print
 from negogv_log import log_exception
 from pydantic import ValidationError
 from typing import List, Tuple, Union
-from googleapiclient.discovery import Resource
 from concurrent.futures import ThreadPoolExecutor
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build, Resource
 from google_auth_oauthlib.flow import InstalledAppFlow
 
 from src.base import lg, SCOPES
-from src.methods.crypt import encrypt
 from src.models import Message, Labels, UserContext
-from src.db.queries import save_token, redis_save, save_msg_ids, save_message, save_token_file
+from src.db.queries import save_msg_ids, save_message
+
 
 # Shared executor to limit the number of concurrent threads
 SAVE_MSG_EXECUTOR = ThreadPoolExecutor(max_workers=5)
 
 
-async def create_token(user_context: UserContext) -> str:
+# async def create_token(user_context: UserContext) -> str:
+def google_auth() -> Tuple[Credentials, str]:
+    # TODO: make it async, so it won't stop the whole server
+    # TODO: why it's local server, change on deploy
     """
     Runs google authorization and saves new token to Postgres and Redis
 
-    Returns: str - filepath where the new token was saved
+    Returns: Tuple[Credentials, str] - tuple with the credentials and an email for the credentials
     """
     flow = InstalledAppFlow.from_client_secrets_file("credentials.json", SCOPES)
-    dumped_token = flow.run_local_server(port=9000).to_json()
-    encrypted_token = encrypt(dumped_token)
+    usr_creds = flow.run_local_server(port=9000)
 
-    redis_key = f"token:{user_context.username}:{user_context.email}"
-    filepath = save_token_file(user_context, encrypted_token)
-
-    if not await save_token(user_context, encrypted_token):
-        lg.warning(f"Couldn't save a new token for {user_context.username} to Postgres")
-    if not await redis_save(redis_key, encrypted_token):
-        lg.warning(f"Couldn't save a new token for {user_context.username} to Redis")
-
-    return filepath
+    service = build("gmail", "v1", credentials=usr_creds)
+    usr_email = service.users().getProfile(userId="me").execute()["emailAddress"]
+    if not usr_email:
+        raise RuntimeError("Google profile returned no email address")
+    return (usr_creds, usr_email)  # type: ignore
 
 
 async def update_msgs_list(

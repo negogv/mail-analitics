@@ -22,12 +22,35 @@ CREATE TABLE IF NOT EXISTS
     );
 
 CREATE TABLE IF NOT EXISTS
-    tokens (
+    users (
         id SERIAL PRIMARY KEY,
-        username TEXT NOT NULL,
-        email TEXT NOT NULL,
-        token_json TEXT NOT NULL
+        email TEXT NOT NULL UNIQUE
+        -- api_key TEXT NOT NULL
     );
 
 CREATE TABLE IF NOT EXISTS
-    users (username TEXT PRIMARY KEY, api_key TEXT NOT NULL);
+    sessions (
+        id SERIAL PRIMARY KEY,
+        secret_hash TEXT NOT NULL UNIQUE,
+        user_id INT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        expires_at TIMESTAMPTZ NOT NULL
+    );
+
+CREATE TABLE IF NOT EXISTS
+    inboxes (
+        id SERIAL PRIMARY KEY,
+        email TEXT NOT NULL UNIQUE,
+        owner_id INT NOT NULL REFERENCES users (id) ON DELETE CASCADE
+    );
+
+CREATE TABLE IF NOT EXISTS
+    tokens (
+        id SERIAL PRIMARY KEY,
+        inbox_id INT NOT NULL REFERENCES inboxes (id) ON DELETE CASCADE,
+        token TEXT NOT NULL,
+        refresh_token TEXT NOT NULL,
+        scopes TEXT[] NOT NULL DEFAULT ARRAY['https://www.googleapis.com/auth/gmail.readonly']::TEXT[],
+        expiry TIMESTAMPTZ,
+        UNIQUE (inbox_id)
+    );

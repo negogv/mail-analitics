@@ -1,22 +1,251 @@
 import os
 import json
 import shutil
+import hashlib
 import psycopg
 import psycopg.rows
 import redis.asyncio as redis
-from typing import List, Union
-from datetime import datetime, timezone
+from typing import List, Tuple, Union
+from datetime import datetime, timedelta, timezone
 
 from src.methods.crypt import decrypt
+from src.db.models import EncryptedToken
 from src.methods.handle_msgs import GmailMessage
 from src.models import Labels, Message, EmailId, UserContext
 from src.base import DB_URL, lg, log_exception, REDIS_HOST, REDIS_PORT, REDIS_DB, PROJ_ROOT, TOKEN
 
 
-# &============================================ Tokens =============================================
+# &============================================ User =============================================
 
 
-async def save_token(user_context: UserContext, encrypted_token: str) -> bool:
+async def get_user_id_by_email(email: str) -> int | None:
+    async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT id FROM users WHERE email = %s;
+                """,
+                (email,),
+            )
+            if row := await cur.fetchone():
+                return row[0]
+
+
+async def get_inbox_id_by_email(email: str, owner_id: int) -> int | None:
+    async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT id FROM inboxes WHERE email = %s AND owner_id = %s;
+                """,
+                (email, owner_id),
+            )
+            if row := await cur.fetchone():
+                return row[0]
+
+
+async def insert_user(email: str, conn: psycopg.AsyncConnection | None = None) -> int:
+    """
+    Inserts a new user to the DB
+
+    Returns:
+        int: The id of new created row in the DB
+    """
+    if conn is None:
+        async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
+            return await insert_user(email, conn)
+    async with conn.cursor() as cur:
+        await cur.execute(
+            """
+            INSERT INTO users (email) VALUES (%s) RETURNING id;
+            """,
+            (email,),
+        )
+        row = await cur.fetchone()
+        return row[0]  # type: ignore
+
+
+async def insert_inbox(email: str, owner_id: int, conn: psycopg.AsyncConnection | None = None) -> int:
+    """
+    Inserts a new Gmail inbox to the DB
+    """
+    if conn is None:
+        async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
+            return await insert_inbox(email, owner_id, conn)
+    async with conn.cursor() as cur:
+        await cur.execute(
+            """
+            INSERT INTO inboxes (email, owner_id) VALUES (%s, %s) RETURNING id;
+            """,
+            (email, owner_id),
+        )
+        row = await cur.fetchone()
+        return row[0]  # type: ignore
+
+
+async def insert_user_n_inbox(email: str) -> Tuple[int, int]:
+    """
+    Inserts a new user and his inbox to the DB
+
+    Args:
+        email (str): User's email address
+
+    Returns:
+        Tuple[int, int]: user_id and inbox_id (ids of the new created rows in the DB)
+    """
+    async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
+        user_id = await insert_user(email, conn)
+        inbox_id = await insert_inbox(email, user_id, conn)
+        return user_id, inbox_id
+
+
+# &============================================ Token =============================================
+
+
+async def save_token(token: EncryptedToken) -> int:
+    """Saves an encrypted token for an inbox and returns its database ID."""
+    async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                INSERT INTO tokens (inbox_id, token, refresh_token, scopes, expiry)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (inbox_id) DO UPDATE SET
+                    token = EXCLUDED.token,
+                    refresh_token = EXCLUDED.refresh_token,
+                    scopes = EXCLUDED.scopes,
+                    expiry = EXCLUDED.expiry
+                RETURNING id;
+                """,
+                (token.inbox_id, token.token, token.refresh_token, token.scopes, token.expiry),
+            )
+            row = await cur.fetchone()
+            token_id = row[0]  # type: ignore
+
+            await cur.execute(
+                """
+                SELECT email FROM inboxes WHERE id = %s;
+                """,
+                (token.inbox_id,),
+            )
+            inbox_row = await cur.fetchone()
+
+    if inbox_row:
+        cached_token = token.model_copy(update={"id": token_id})
+        await redis_save(f"token:{inbox_row[0]}", cached_token.model_dump_json())
+
+    return token_id
+
+
+async def retrieve_token(inbox_email: str) -> EncryptedToken | None:
+    """Retrieves the encrypted token associated with an inbox email."""
+    cached_token = await redis_retrieve(f"token:{inbox_email}")
+    if cached_token:
+        try:
+            return EncryptedToken.model_validate_json(cached_token)
+        except ValueError:
+            lg.warning("Cached token could not be parsed; retrieving it from PostgreSQL")
+
+    token: EncryptedToken | None = None
+    async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT tokens.id, tokens.inbox_id, tokens.token, tokens.refresh_token, tokens.scopes, tokens.expiry
+                FROM tokens
+                JOIN inboxes ON inboxes.id = tokens.inbox_id
+                WHERE inboxes.email = %s;
+                """,
+                (inbox_email,),
+            )
+            if row := await cur.fetchone():
+                token = EncryptedToken(
+                    id=row[0],
+                    inbox_id=row[1],
+                    token=row[2],
+                    refresh_token=row[3],
+                    scopes=row[4],
+                    expiry=row[5],
+                )
+
+    if token:
+        await redis_save(f"token:{inbox_email}", token.model_dump_json())
+        return token
+
+
+# &============================================ Sessions =============================================
+
+
+async def insert_session(secret_hash: str, user_id: int, expires_at: datetime | None = None, conn: psycopg.AsyncConnection | None = None):
+    if not expires_at:
+        expires_at = datetime.now(timezone.utc) + timedelta(hours=24.0)
+    if conn is None:
+        async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
+            return await insert_session(secret_hash, user_id, expires_at, conn)
+    async with conn.cursor() as cur:
+        await cur.execute(
+            """
+            INSERT INTO sessions (secret_hash, user_id, expires_at) VALUES (%s, %s, %s);
+            """,
+            (secret_hash, user_id, expires_at),
+        )
+
+    expires_in = int((expires_at - datetime.now(timezone.utc)).total_seconds())
+    if expires_in > 0:
+        await redis_save(
+            f"session:{secret_hash}",
+            json.dumps({"user_id": user_id, "expires_at": expires_at.isoformat()}),
+            expires_in,
+        )
+
+
+async def get_active_session_user_id(session_secret: str) -> int | None:
+    """Returns the user ID for an active session secret, if one exists."""
+    secret_hash = hashlib.sha256(session_secret.encode()).hexdigest()
+    now = datetime.now(timezone.utc)
+
+    cached_session = await redis_retrieve(f"session:{secret_hash}")
+    if cached_session:
+        try:
+            session = json.loads(cached_session)
+            expires_at = datetime.fromisoformat(session["expires_at"])
+            user_id = session["user_id"]
+            if expires_at > now and isinstance(user_id, int):
+                return user_id
+        except json.JSONDecodeError, KeyError, TypeError, ValueError:
+            lg.warning("Cached session could not be parsed; retrieving it from PostgreSQL")
+
+    async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT user_id, expires_at
+                FROM sessions
+                WHERE secret_hash = %s AND expires_at > NOW();
+                """,
+                (secret_hash,),
+            )
+            row = await cur.fetchone()
+
+    if not row:
+        return None
+
+    user_id, expires_at = row
+    expires_in = int((expires_at - now).total_seconds())
+    if expires_in > 0:
+        await redis_save(
+            f"session:{secret_hash}",
+            json.dumps({"user_id": user_id, "expires_at": expires_at.isoformat()}),
+            expires_in,
+        )
+
+    return user_id
+
+
+# &============================================ old token logic =============================================
+
+
+async def save_token_old(user_context: UserContext, encrypted_token: str) -> bool:
     try:
         async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
             async with conn.cursor() as cur:
@@ -33,7 +262,7 @@ async def save_token(user_context: UserContext, encrypted_token: str) -> bool:
         return False
 
 
-async def retrieve_token(user_context: UserContext) -> bool:
+async def retrieve_token_old(user_context: UserContext) -> bool:
     """
     Retrieves token from Postgres, saves it to Redis, and writes the decrypted token to token.json.
 
@@ -124,11 +353,24 @@ async def redis_save(key: str, value: str, expire: int | None = None) -> bool:
         return False
 
 
+async def redis_retrieve(key: str) -> bytes | str | None:
+    """Retrieves a key from Redis."""
+    try:
+        async with redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=REDIS_DB) as client:
+            return await client.get(key)
+    except Exception as e:
+        lg.error(f"Error retrieving key {key} from Redis")
+        log_exception(e)
+        return None
+
+
+#! veraltet
 async def redis_retrieve_path(user_context: UserContext) -> bytes | str | None:
     async with redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=REDIS_DB) as client:
         return await client.get(f"path:{user_context.username}:{user_context.email}")
 
 
+#! veraltet
 async def redis_retrieve_token(user_context: UserContext) -> bytes | str | None:
     async with redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=REDIS_DB) as client:
         return await client.get(f"token:{user_context.username}:{user_context.email}")
@@ -253,7 +495,8 @@ async def save_message(message: Message, usr_ctx: UserContext) -> Message | None
         message.sender_name = name
         message.subject = subject
         message.internal_date = internal_date
-        message.sent_at = internal_date
+        #! Pylance error
+        # message.sent_at = internal_date
         return message
     except ValueError as val_err:
         lg.error("Error, probably wrong argument given to GmailMessage")

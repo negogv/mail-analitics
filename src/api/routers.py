@@ -1,16 +1,28 @@
+import psycopg
 from icecream import ic
 from http import HTTPStatus
 from typing import Optional
 from negogv_log import log_exception
 from fastapi.responses import JSONResponse
+from googleapiclient.errors import HttpError
 from googleapiclient.discovery import Resource
+
+# from google.auth.transport.requests import Request
 from fastapi import Depends, APIRouter, Query, Request, BackgroundTasks
 
 
 from src.models import UserContext
 from src.base import get_service, get_user_context, lg
-from src.db.queries import check_token_exists, retrieve_token, set_current_token
-from src.methods.request_api import update_msgs_list, create_token, sync_unsynced_details, retrieve_msg_list
+from src.api.auth import login_user, reg_user, start_new_session
+from src.db.queries import (
+    save_token,
+    retrieve_token,
+    set_current_token,
+    check_token_exists,
+    get_user_id_by_email,
+    get_active_session_user_id,
+)
+from src.methods.request_api import google_auth, update_msgs_list, sync_unsynced_details, retrieve_msg_list
 
 # &============================================ Update emails_ids table =============================================
 
@@ -66,6 +78,50 @@ async def update_sent(
 # &============================================ Auth =============================================
 
 authRouter = APIRouter(prefix="/auth")
+
+
+@authRouter.post("/login", response_class=JSONResponse)
+async def login(request: Request):
+    """
+    If there is no session and no token
+
+    Use to signup/login the user
+    runs google sign in, checks wether the user is already registered, does registration if needed and sends logged in cookies
+    """
+    # after all of that the user is redirected to some profile page, sees his inboxes and can send some requests
+
+    if session_secret := request.cookies.get("session_secret"):
+        if await get_active_session_user_id(session_secret) is not None:
+            return JSONResponse({"message": "Already authorized"}, status_code=HTTPStatus.OK)
+
+    try:
+        creds, usr_email = google_auth()
+        usr_id = await get_user_id_by_email(usr_email)
+
+        if usr_id is None:
+            token, usr_id = await reg_user(creds, usr_email)
+        else:
+            token = await login_user(creds, usr_email, usr_id)
+
+        await save_token(token)
+        session_secret = await start_new_session(usr_id)
+
+    except (HttpError, RuntimeError) as error:
+        lg.error("Google rejected the login request")
+        log_exception(error)
+        return JSONResponse({"message": "Google authorization failed"}, status_code=HTTPStatus.BAD_GATEWAY)
+    except psycopg.Error as error:
+        lg.error("Database operation failed during login")
+        log_exception(error)
+        return JSONResponse({"message": "Login is temporarily unavailable"}, status_code=HTTPStatus.SERVICE_UNAVAILABLE)
+    except Exception as error:
+        lg.error("Unexpected error during login")
+        log_exception(error)
+        return JSONResponse({"message": "Unable to complete login"}, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
+
+    response = JSONResponse({"message": "Authorized"}, status_code=HTTPStatus.OK)
+    response.set_cookie("session_secret", session_secret, httponly=True, secure=True, samesite="lax")
+    return response
 
 
 @authRouter.patch("/gtoken", response_class=JSONResponse)

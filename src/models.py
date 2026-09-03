@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from typing import Dict, List, Literal, Optional, Union
+from typing import Dict, List, Literal, Optional
 from pydantic import BaseModel, Field, AliasChoices, field_validator
 
 Labels = Literal[
@@ -88,8 +88,8 @@ class EmailId(BaseModel):
     messageId: str
 
 
-class Token(BaseModel):
-    id: Union[int, None] = None
-    username: str
-    email: str
-    token: Dict
+# class Token(BaseModel):
+#     id: Union[int, None] = None
+#     username: str
+#     email: str
+#     token: Dict

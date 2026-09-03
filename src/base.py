@@ -24,6 +24,8 @@ REDIS_HOST = env.str("REDIS_HOST")
 REDIS_PORT = env.int("REDIS_PORT")
 REDIS_DB = env.str("REDIS_DB_NUM", "1")
 PROJ_ROOT = env.str("PROJ_ROOT")
+CLIENT_ID = env.str("CLIENT_ID")
+CLIENT_SECRET = env.str("CLIENT_SECRET")
 
 
 lg = setup_logger(LOGS)
@@ -65,6 +67,7 @@ async def get_user_context(
     This acts as a simple authorization middleware.
     """
     from src.models import UserContext
+
     if not username or not email:
         raise HTTPException(status_code=401, detail="User authentication failed: Manal-Username and Manal-Email headers are required.")
     return UserContext(username=username, email=email)
