@@ -1,6 +1,7 @@
 import os
 from environs import env
 from http import HTTPStatus
+from warnings import deprecated
 from fastapi import Header, HTTPException
 from google.oauth2.credentials import Credentials
 from negogv_log import setup_logger, log_exception
@@ -31,6 +32,7 @@ CLIENT_SECRET = env.str("CLIENT_SECRET")
 lg = setup_logger(LOGS)
 
 
+@deprecated("Legacy file-based token logic: loads the token from the TOKEN file on disk instead of the encrypted DB token")
 def init_service() -> Resource | None:
     try:
         creds = None
@@ -58,6 +60,7 @@ def init_service() -> Resource | None:
 # ============================================ Dependencies =============================================
 
 
+@deprecated("Legacy header-based identity: Manal-* headers are not authenticated; use the session cookie instead")
 async def get_user_context(
     username: str = Header(..., alias="Manal-Username", description="The user's username"),
     email: str = Header(..., alias="Manal-Email", description="The current email"),
@@ -73,6 +76,7 @@ async def get_user_context(
     return UserContext(username=username, email=email)
 
 
+@deprecated("Legacy file-based token logic: builds the service from the TOKEN file instead of the encrypted DB token")
 async def get_service() -> Resource:
     service = init_service()
     if not service:

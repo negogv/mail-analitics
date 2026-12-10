@@ -1,10 +1,12 @@
-import psycopg
+from typing import List
+from warnings import deprecated
+
 import numpy as np
 import pandas as pd
-from typing import List
+import psycopg
 from environs import env
-from rich.table import Table
 from rich.console import Console
+from rich.table import Table
 
 from src.base import DB_URL
 from src.models import UserContext
@@ -21,6 +23,7 @@ class Analytics:
     Provides analytical methods for processing email data using Pandas.
     """
 
+    @deprecated("Legacy UserContext logic: queries emails by uctx.email instead of a session-resolved user_id and its inboxes")
     def __init__(self, uctx: UserContext, sender_email: List[str] | None = None):
         """Queries Postgres and returns a Pandas DataFrame containing emails data."""
 

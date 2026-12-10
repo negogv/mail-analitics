@@ -12,7 +12,9 @@ dependencies = [
     "google-auth-httplib2>=0.4.0",
     "google-auth-oauthlib>=1.4.0",
     "icecream>=2.2.0",
+    "joblib>=1.6.0",
     "jose>=1.0.0",
+    "matplotlib>=3.11.2",
     "negogv-log>=0.1.7",
     "numpy>=2.4.6",
     "pandas>=3.0.3",
@@ -23,7 +25,9 @@ dependencies = [
     "python-multipart>=0.0.9",
     "redis>=8.0.0",
     "rich>=15.0.0",
+    "scikit-learn>=1.9.1",
     "uvicorn>=0.48.0",
 ]
 [tool.ruff.lint]
+extend = "/home/negogv/.config/ruff/ruff.toml"
 ignore = ["E265"]

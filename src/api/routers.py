@@ -1,28 +1,29 @@
-import psycopg
-from icecream import ic
 from http import HTTPStatus
 from typing import Optional
-from negogv_log import log_exception
-from fastapi.responses import JSONResponse
-from googleapiclient.errors import HttpError
-from googleapiclient.discovery import Resource
+from warnings import deprecated
+
+import psycopg
 
 # from google.auth.transport.requests import Request
-from fastapi import Depends, APIRouter, Query, Request, BackgroundTasks
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request
+from fastapi.responses import JSONResponse
+from googleapiclient.discovery import Resource
+from googleapiclient.errors import HttpError
+from icecream import ic
+from negogv_log import log_exception
 
-
-from src.models import UserContext
-from src.base import get_service, get_user_context, lg
 from src.api.auth import login_user, reg_user, start_new_session
+from src.base import get_service, get_user_context, lg
 from src.db.queries import (
-    save_token,
-    retrieve_token,
-    set_current_token,
     check_token_exists,
-    get_user_id_by_email,
     get_active_session_user_id,
+    get_user_id_by_email,
+    retrieve_token,
+    save_token,
+    set_current_token,
 )
-from src.methods.request_api import google_auth, update_msgs_list, sync_unsynced_details, retrieve_msg_list
+from src.methods.request_api import google_auth, retrieve_msg_list, sync_unsynced_details, update_msgs_list
+from src.models import UserContext
 
 # &============================================ Update emails_ids table =============================================
 
@@ -30,6 +31,7 @@ updateRouter = APIRouter(prefix="/update")
 
 
 @updateRouter.patch("/inbox", response_class=JSONResponse)
+@deprecated("Legacy auth: uses header-based UserContext and the file-based Gmail service instead of the session and DB token")
 async def update_inbox(
     request: Request,
     background_tasks: BackgroundTasks,
@@ -55,6 +57,7 @@ async def update_inbox(
 
 
 @updateRouter.patch("/sent", response_class=JSONResponse)
+@deprecated("Legacy auth: uses header-based UserContext and the file-based Gmail service instead of the session and DB token")
 async def update_sent(
     request: Request,
     background_tasks: BackgroundTasks,
@@ -125,6 +128,7 @@ async def login(request: Request):
 
 
 @authRouter.patch("/gtoken", response_class=JSONResponse)
+@deprecated("Legacy auth: built around UserContext and file-based token logic; should start from the session cookie and save credentials via save_token")
 async def patch_gtoken(usr_ctx: UserContext = Depends(get_user_context)):
     if await retrieve_token(usr_ctx):
         return JSONResponse({"message": "Successfully updated your Gmail API token"}, status_code=HTTPStatus.OK)
@@ -138,6 +142,7 @@ async def patch_gtoken(usr_ctx: UserContext = Depends(get_user_context)):
 
 
 @authRouter.get("/check", response_class=JSONResponse)
+@deprecated("Legacy auth: checks the header-based UserContext instead of the session cookie")
 async def check_authorization(user_context: UserContext = Depends(get_user_context)):
     if await check_token_exists(user_context):
         return JSONResponse({"message": "Authorized"}, status_code=HTTPStatus.OK)

@@ -7,6 +7,7 @@ import psycopg.rows
 import redis.asyncio as redis
 from typing import List, Tuple, Union
 from datetime import datetime, timedelta, timezone
+from warnings import deprecated
 
 from src.methods.crypt import decrypt
 from src.db.models import EncryptedToken
@@ -245,6 +246,7 @@ async def get_active_session_user_id(session_secret: str) -> int | None:
 # &============================================ old token logic =============================================
 
 
+@deprecated("Legacy UserContext token logic: use save_token with EncryptedToken instead")
 async def save_token_old(user_context: UserContext, encrypted_token: str) -> bool:
     try:
         async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
@@ -262,6 +264,7 @@ async def save_token_old(user_context: UserContext, encrypted_token: str) -> boo
         return False
 
 
+@deprecated("Legacy UserContext token logic: writes the decrypted token to a file; use retrieve_token with an inbox email instead")
 async def retrieve_token_old(user_context: UserContext) -> bool:
     """
     Retrieves token from Postgres, saves it to Redis, and writes the decrypted token to token.json.
@@ -301,6 +304,7 @@ async def retrieve_token_old(user_context: UserContext) -> bool:
         return False
 
 
+@deprecated("Legacy file-based token logic: writes the decrypted token to a file on disk")
 def save_token_file(uctx: UserContext, encrypted_token: str):
     decrypted_token = decrypt(encrypted_token)
 
@@ -311,6 +315,7 @@ def save_token_file(uctx: UserContext, encrypted_token: str):
     return filepath
 
 
+@deprecated("Legacy UserContext token logic: checks the old token schema by username and email")
 async def check_token_exists(user_context: UserContext) -> bool:
     """Checks if a token exists for the given user_context in both Postgres and Redis."""
     try:
@@ -364,18 +369,19 @@ async def redis_retrieve(key: str) -> bytes | str | None:
         return None
 
 
-#! veraltet
+@deprecated("Legacy UserContext token logic")
 async def redis_retrieve_path(user_context: UserContext) -> bytes | str | None:
     async with redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=REDIS_DB) as client:
         return await client.get(f"path:{user_context.username}:{user_context.email}")
 
 
-#! veraltet
+@deprecated("Legacy UserContext token logic")
 async def redis_retrieve_token(user_context: UserContext) -> bytes | str | None:
     async with redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=REDIS_DB) as client:
         return await client.get(f"token:{user_context.username}:{user_context.email}")
 
 
+@deprecated("Legacy file-based token logic: overwrites the shared TOKEN file with the given token path")
 def set_current_token(token_path: str):
     shutil.move(token_path, TOKEN)
 
