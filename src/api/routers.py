@@ -1,29 +1,28 @@
+import hashlib
 from http import HTTPStatus
 from typing import Optional
-from warnings import deprecated
 
 import psycopg
 
-# from google.auth.transport.requests import Request
 from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request
 from fastapi.responses import JSONResponse
 from googleapiclient.discovery import Resource
 from googleapiclient.errors import HttpError
-from icecream import ic
 from negogv_log import log_exception
 
 from src.api.auth import login_user, reg_user, start_new_session
-from src.base import get_service, get_user_context, lg
+from src.base import get_current_user_id, get_gmail_service, get_inbox_context, lg
 from src.db.queries import (
-    check_token_exists,
+    delete_session,
     get_active_session_user_id,
+    get_inbox_id_by_email,
+    get_inboxes_by_user,
     get_user_id_by_email,
-    retrieve_token,
+    insert_inbox,
     save_token,
-    set_current_token,
 )
 from src.methods.request_api import google_auth, retrieve_msg_list, sync_unsynced_details, update_msgs_list
-from src.models import UserContext
+from src.models import InboxContext
 
 # &============================================ Update emails_ids table =============================================
 
@@ -31,49 +30,44 @@ updateRouter = APIRouter(prefix="/update")
 
 
 @updateRouter.patch("/inbox", response_class=JSONResponse)
-@deprecated("Legacy auth: uses header-based UserContext and the file-based Gmail service instead of the session and DB token")
 async def update_inbox(
     request: Request,
     background_tasks: BackgroundTasks,
     days: Optional[int] = Query(None),
-    user_context: UserContext = Depends(get_user_context),
-    service: Resource = Depends(get_service),
+    inbox: InboxContext = Depends(get_inbox_context),
+    service: Resource = Depends(get_gmail_service),
 ) -> JSONResponse:
-    # TODO: Auth
     try:
-        success = await update_msgs_list(service, user_context, ["INBOX"], days or 30)  # updated email_ids
+        success = await update_msgs_list(service, inbox, ["INBOX"], days or 30)  # updated email_ids
         if success[0]:
-            await retrieve_msg_list(service, success[1], user_context)
-            #! await sync_unsynced_details(service, user_context)  # updating emails
-            #! background_tasks.add_task(sync_unsynced_details, service, user_context)  # updating emails
+            await retrieve_msg_list(service, success[1], inbox)
+            background_tasks.add_task(sync_unsynced_details, inbox)
             return JSONResponse({"message": "Successfully updated inbox emails!", "numOfMsgs": len(success[1])}, status_code=HTTPStatus.OK)
         return JSONResponse(
             {"message": "Unknown error occurred", "numOfMsgs": len(success[1])}, status_code=HTTPStatus.INTERNAL_SERVER_ERROR
         )
     except Exception as e:
-        lg.error(f"Couldn't update inbox for user {user_context.username}")
+        lg.error(f"Couldn't update inbox for user {inbox.user_id}")
         log_exception(e)
         return JSONResponse({"message": "Unknown error occurred"}, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
 
 
 @updateRouter.patch("/sent", response_class=JSONResponse)
-@deprecated("Legacy auth: uses header-based UserContext and the file-based Gmail service instead of the session and DB token")
 async def update_sent(
     request: Request,
     background_tasks: BackgroundTasks,
     days: Optional[int] = Query(None),
-    user_context: UserContext = Depends(get_user_context),
-    service: Resource = Depends(get_service),
+    inbox: InboxContext = Depends(get_inbox_context),
+    service: Resource = Depends(get_gmail_service),
 ) -> JSONResponse:
-    # TODO: Auth
     try:
-        success = await update_msgs_list(service, user_context, ["SENT"], days or 30)
+        success = await update_msgs_list(service, inbox, ["SENT"], days or 30)
         if success[0]:
-            background_tasks.add_task(sync_unsynced_details, service, user_context)
-            return JSONResponse({"message": "Successfully updated sent emails!", "numOfMsgs": success[1]}, status_code=HTTPStatus.OK)
-        return JSONResponse({"message": "Unknown error occurred", "numOfMsgs": success[1]}, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
+            background_tasks.add_task(sync_unsynced_details, inbox)
+            return JSONResponse({"message": "Successfully updated sent emails!", "numOfMsgs": len(success[1])}, status_code=HTTPStatus.OK)
+        return JSONResponse({"message": "Unknown error occurred", "numOfMsgs": len(success[1])}, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
     except Exception as e:
-        lg.error(f"Couldn't update sent for user {user_context.username}")
+        lg.error(f"Couldn't update sent for user {inbox.user_id}")
         log_exception(e)
         return JSONResponse({"message": "Unknown error occurred"}, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
 
@@ -85,20 +79,13 @@ authRouter = APIRouter(prefix="/auth")
 
 @authRouter.post("/login", response_class=JSONResponse)
 async def login(request: Request):
-    """
-    If there is no session and no token
-
-    Use to signup/login the user
-    runs google sign in, checks wether the user is already registered, does registration if needed and sends logged in cookies
-    """
-    # after all of that the user is redirected to some profile page, sees his inboxes and can send some requests
-
-    if session_secret := request.cookies.get("session_secret"):
-        if await get_active_session_user_id(session_secret) is not None:
-            return JSONResponse({"message": "Already authorized"}, status_code=HTTPStatus.OK)
-
+    """Sign in with Google and start a cookie-based application session."""
     try:
-        creds, usr_email = google_auth()
+        if session_secret := request.cookies.get("session_secret"):
+            if await get_active_session_user_id(session_secret) is not None:
+                return JSONResponse({"message": "Already authorized"}, status_code=HTTPStatus.OK)
+
+        creds, usr_email = await google_auth()
         usr_id = await get_user_id_by_email(usr_email)
 
         if usr_id is None:
@@ -112,38 +99,69 @@ async def login(request: Request):
     except (HttpError, RuntimeError) as error:
         lg.error("Google rejected the login request")
         log_exception(error)
-        return JSONResponse({"message": "Google authorization failed"}, status_code=HTTPStatus.BAD_GATEWAY)
+        response = JSONResponse({"message": "Google authorization failed"}, status_code=HTTPStatus.BAD_GATEWAY)
     except psycopg.Error as error:
         lg.error("Database operation failed during login")
         log_exception(error)
-        return JSONResponse({"message": "Login is temporarily unavailable"}, status_code=HTTPStatus.SERVICE_UNAVAILABLE)
+        response = JSONResponse({"message": "Login is temporarily unavailable"}, status_code=HTTPStatus.SERVICE_UNAVAILABLE)
     except Exception as error:
         lg.error("Unexpected error during login")
         log_exception(error)
-        return JSONResponse({"message": "Unable to complete login"}, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
+        response = JSONResponse({"message": "Unable to complete login"}, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
+    else:
+        response = JSONResponse({"message": "Authorized"}, status_code=HTTPStatus.OK)
+        response.set_cookie("session_secret", session_secret, httponly=True, secure=True, samesite="lax")
+        return response
 
-    response = JSONResponse({"message": "Authorized"}, status_code=HTTPStatus.OK)
-    response.set_cookie("session_secret", session_secret, httponly=True, secure=True, samesite="lax")
+    response.delete_cookie("session_secret")
     return response
 
 
 @authRouter.patch("/gtoken", response_class=JSONResponse)
-@deprecated("Legacy auth: built around UserContext and file-based token logic; should start from the session cookie and save credentials via save_token")
-async def patch_gtoken(usr_ctx: UserContext = Depends(get_user_context)):
-    if await retrieve_token(usr_ctx):
-        return JSONResponse({"message": "Successfully updated your Gmail API token"}, status_code=HTTPStatus.OK)
+async def patch_gtoken(user_id: int = Depends(get_current_user_id)):
+    try:
+        creds, usr_email = await google_auth()
+        owner_id = await get_user_id_by_email(usr_email)
+        if owner_id is not None and owner_id != user_id:
+            return JSONResponse({"message": "Inbox belongs to another user"}, status_code=HTTPStatus.CONFLICT)
 
-    lg.info("creating new token")
-    token_path = await create_token(usr_ctx)
-    if token_path:
-        set_current_token(token_path)
-        return JSONResponse({"message": "Google login is was successful, token was saved to the DB"})
-    return JSONResponse({"message": "Google login has been interrupted, no token was updated"}, status_code=HTTPStatus.BAD_GATEWAY)
+        inbox_id = await get_inbox_id_by_email(usr_email, user_id)
+        if inbox_id is None:
+            await insert_inbox(usr_email, user_id)
+
+        token = await login_user(creds, usr_email, user_id)
+        await save_token(token)
+        return JSONResponse({"message": "Successfully updated your Gmail API token"}, status_code=HTTPStatus.OK)
+    except (HttpError, RuntimeError) as error:
+        lg.error("Google rejected the inbox authorization request")
+        log_exception(error)
+        return JSONResponse({"message": "Google authorization failed"}, status_code=HTTPStatus.BAD_GATEWAY)
+    except Exception as error:
+        lg.error("Unexpected error during inbox authorization")
+        log_exception(error)
+        return JSONResponse({"message": "Unable to update Gmail authorization"}, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
 
 
 @authRouter.get("/check", response_class=JSONResponse)
-@deprecated("Legacy auth: checks the header-based UserContext instead of the session cookie")
-async def check_authorization(user_context: UserContext = Depends(get_user_context)):
-    if await check_token_exists(user_context):
-        return JSONResponse({"message": "Authorized"}, status_code=HTTPStatus.OK)
-    return JSONResponse({"message": "Unauthorized"}, status_code=HTTPStatus.UNAUTHORIZED)
+async def check_authorization(user_id: int = Depends(get_current_user_id)):
+    inboxes = await get_inboxes_by_user(user_id)
+    return JSONResponse(
+        {"message": "Authorized", "user_id": user_id, "inboxes": [{"inbox_id": inbox_id, "email": email} for inbox_id, email in inboxes]},
+        status_code=HTTPStatus.OK,
+    )
+
+
+@authRouter.post("/logout", response_class=JSONResponse)
+async def logout(request: Request):
+    try:
+        if session_secret := request.cookies.get("session_secret"):
+            secret_hash = hashlib.sha256(session_secret.encode()).hexdigest()
+            await delete_session(secret_hash)
+    except Exception as error:
+        lg.error("Unable to revoke application session")
+        log_exception(error)
+        response = JSONResponse({"message": "Unable to complete logout"}, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
+    else:
+        response = JSONResponse({"message": "Logged out"}, status_code=HTTPStatus.OK)
+    response.delete_cookie("session_secret")
+    return response

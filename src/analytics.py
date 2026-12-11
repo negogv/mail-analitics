@@ -1,15 +1,13 @@
+import asyncio
 from typing import List
-from warnings import deprecated
 
 import numpy as np
 import pandas as pd
-import psycopg
 from environs import env
 from rich.console import Console
 from rich.table import Table
 
-from src.base import DB_URL
-from src.models import UserContext
+from src.db.queries import get_emails_for_analytics, get_user_id_by_email
 
 # Configure Pandas to show ALL rows and columns without truncation
 pd.set_option("display.max_rows", None)
@@ -23,37 +21,17 @@ class Analytics:
     Provides analytical methods for processing email data using Pandas.
     """
 
-    @deprecated("Legacy UserContext logic: queries emails by uctx.email instead of a session-resolved user_id and its inboxes")
-    def __init__(self, uctx: UserContext, sender_email: List[str] | None = None):
+    def __init__(self, user_id: int, inbox_emails: List[str] | None = None):
         """Queries Postgres and returns a Pandas DataFrame containing emails data."""
 
-        if not sender_email:
-            sender_email = [uctx.email]
-
-        query = """
-            SELECT
-                id,
-                label_ids,
-                payload,
-                internal_date,
-                received_email,
-                sender_email,
-                sender_name,
-                subject,
-                additional
-            FROM emails
-            WHERE received_email = ANY(%s);
-        """
-        params = []
-        params.append([sender_email])
-
-        import warnings
-
-        with psycopg.connect(DB_URL) as conn:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", category=UserWarning)
-                df = pd.read_sql_query(query, conn, params=params)
-
+        rows = asyncio.run(get_emails_for_analytics(user_id, inbox_emails))
+        df = pd.DataFrame(
+            rows,
+            columns=[
+                "id", "label_ids", "payload", "internal_date", "received_email",
+                "sender_email", "sender_name", "subject", "additional",
+            ],
+        )
         df["internal_date"] = pd.to_datetime(df["internal_date"])
         self.df = df
 
@@ -152,10 +130,11 @@ if __name__ == "__main__":
     EMAIL_2 = env.str("EMAIL_2")
     EMAIL_3 = env.str("EMAIL_3")
 
-    ctx = {"username": "negogv", "email": EMAIL_1}
-    usr_ctx = UserContext(**ctx)
+    user_id = asyncio.run(get_user_id_by_email(EMAIL_1))
+    if user_id is None:
+        raise SystemExit("No registered user owns EMAIL_1; log in through POST /auth/login first")
 
-    anal = Analytics(usr_ctx, [EMAIL_1, EMAIL_2, EMAIL_3])
+    anal = Analytics(user_id, [EMAIL_1, EMAIL_2, EMAIL_3])
 
     console = Console()
     console.print("\n" + "=" * 80, style="bold blue")

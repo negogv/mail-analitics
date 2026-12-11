@@ -71,8 +71,9 @@ class Message(BaseModel):
 # ============================================ API Models =============================================
 
 
-class UserContext(BaseModel):
-    username: str
+class InboxContext(BaseModel):
+    user_id: int
+    inbox_id: int
     email: str
 
 
@@ -82,7 +83,7 @@ class UserContext(BaseModel):
 class EmailId(BaseModel):
     id: Optional[int] = None
     created: datetime
-    account: str
+    inbox_id: int
     email: str
     labels: List[str]
     messageId: str

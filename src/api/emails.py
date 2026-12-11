@@ -3,8 +3,7 @@ from typing import Optional, List
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, Query, HTTPException
 
-from src.models import UserContext
-from src.base import get_user_context
+from src.base import get_current_user_id
 from src.db.queries import get_user_emails
 
 emailsRouter = APIRouter(prefix="/emails")
@@ -26,7 +25,7 @@ def parse_query_date(date_str: str | None) -> datetime | None:
 
 @emailsRouter.get("", response_model=List[dict])
 async def get_emails(
-    user_context: UserContext = Depends(get_user_context),
+    user_id: int = Depends(get_current_user_id),
     email: Optional[str] = Query(None, description="Filter by receiver email address"),
     sender_email: Optional[str] = Query(None, description="Filter by sender email address"),
     sender_name: Optional[str] = Query(None, description="Filter by sender name"),
@@ -39,8 +38,8 @@ async def get_emails(
     parsed_to = parse_query_date(to_date)
 
     emails = await get_user_emails(
-        username=user_context.username,
-        email=email or user_context.email,
+        user_id=user_id,
+        email=email,
         sender_email=sender_email,
         sender_name=sender_name,
         label=label,

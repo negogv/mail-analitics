@@ -1,30 +1,24 @@
-import os
+import asyncio
 from environs import env
 from http import HTTPStatus
-from warnings import deprecated
-from fastapi import Header, HTTPException
-from google.oauth2.credentials import Credentials
-from negogv_log import setup_logger, log_exception
-from google.auth.transport.requests import Request
+from fastapi import Depends, HTTPException, Query, Request, Response
+from google.auth.exceptions import RefreshError
+from negogv_log import setup_logger
+from google.auth.transport.requests import Request as GoogleRequest
 from googleapiclient.discovery import build, Resource
-from google_auth_oauthlib.flow import InstalledAppFlow
 
-# UserContext is imported inside functions to prevent circular import
+from src.models import InboxContext
 
 
 env.read_env()
 SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
-TOKEN = env.str("TOKEN")
 LOGS = env.str("LOGS")
 CREDENTIALS = env.str("CREDENTIALS")
-SAVETO_PATH = env.str("SAVETO_PATH")
-CURRENT_USER = env.str("CURRENT_USER")
 DB_URL = env.str("DB_URL")
 ENCRYPTION_KEY = env.str("ENCRYPTION_KEY")
 REDIS_HOST = env.str("REDIS_HOST")
 REDIS_PORT = env.int("REDIS_PORT")
 REDIS_DB = env.str("REDIS_DB_NUM", "1")
-PROJ_ROOT = env.str("PROJ_ROOT")
 CLIENT_ID = env.str("CLIENT_ID")
 CLIENT_SECRET = env.str("CLIENT_SECRET")
 
@@ -32,55 +26,59 @@ CLIENT_SECRET = env.str("CLIENT_SECRET")
 lg = setup_logger(LOGS)
 
 
-@deprecated("Legacy file-based token logic: loads the token from the TOKEN file on disk instead of the encrypted DB token")
-def init_service() -> Resource | None:
-    try:
-        creds = None
-        if os.path.exists(TOKEN):
-            creds = Credentials.from_authorized_user_file(TOKEN, SCOPES)
-
-        if not creds or not creds.valid:
-            if creds and creds.expired and creds.refresh_token:
-                creds.refresh(Request())
-            else:
-                flow = InstalledAppFlow.from_client_secrets_file(CREDENTIALS, SCOPES)
-                creds = flow.run_local_server(port=0)
-            with open(TOKEN, "w") as token:
-                token.write(creds.to_json())
-
-        service = build("gmail", "v1", credentials=creds)
-
-        return service
-    except Exception as error:
-        lg.error("An error occurred on init_service:")
-        log_exception(error)
-        return None
-
-
 # ============================================ Dependencies =============================================
 
 
-@deprecated("Legacy header-based identity: Manal-* headers are not authenticated; use the session cookie instead")
-async def get_user_context(
-    username: str = Header(..., alias="Manal-Username", description="The user's username"),
-    email: str = Header(..., alias="Manal-Email", description="The current email"),
-):
-    """
-    Dependency to extract and verify user context from headers.
-    This acts as a simple authorization middleware.
-    """
-    from src.models import UserContext
+async def get_current_user_id(request: Request) -> int:
+    from src.db.queries import get_active_session_user_id
 
-    if not username or not email:
-        raise HTTPException(status_code=401, detail="User authentication failed: Manal-Username and Manal-Email headers are required.")
-    return UserContext(username=username, email=email)
-
-
-@deprecated("Legacy file-based token logic: builds the service from the TOKEN file instead of the encrypted DB token")
-async def get_service() -> Resource:
-    service = init_service()
-    if not service:
+    session_secret = request.cookies.get("session_secret")
+    user_id = await get_active_session_user_id(session_secret) if session_secret else None
+    if user_id is None:
+        response = Response()
+        response.delete_cookie("session_secret", httponly=True, secure=True, samesite="lax")
         raise HTTPException(
-            status_code=HTTPStatus.UNAUTHORIZED, detail="The user with given username and email doesn't exist in our system"
+            status_code=HTTPStatus.UNAUTHORIZED,
+            detail="Not authenticated",
+            headers={"Set-Cookie": response.headers["set-cookie"]},
         )
-    return service
+    return user_id
+
+
+async def get_inbox_context(
+    email: str | None = Query(None, description="An owned Gmail inbox; defaults to your primary inbox"),
+    user_id: int = Depends(get_current_user_id),
+) -> InboxContext:
+    from src.db.queries import get_user_inbox
+
+    inbox = await get_user_inbox(user_id, email)
+    if inbox is None:
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail="Inbox not found for this user")
+    return InboxContext(user_id=user_id, inbox_id=inbox[0], email=inbox[1])
+
+
+async def build_gmail_service(inbox_id: int, inbox_email: str) -> Resource:
+    from src.db.models import EncryptedToken
+    from src.db.queries import retrieve_token, save_token
+
+    encrypted_token = await retrieve_token(inbox_email)
+    if encrypted_token is None or encrypted_token.inbox_id != inbox_id:
+        raise HTTPException(status_code=HTTPStatus.UNAUTHORIZED, detail="Gmail authorization required")
+
+    creds = encrypted_token.to_credentials()
+    if creds.expired and creds.refresh_token:
+        try:
+            await asyncio.to_thread(creds.refresh, GoogleRequest())
+        except RefreshError as error:
+            raise HTTPException(
+                status_code=HTTPStatus.UNAUTHORIZED, detail="Gmail authorization expired; please re-authorize"
+            ) from error
+        await save_token(await EncryptedToken.from_credentials(inbox_id, creds, previous_token=encrypted_token))
+
+    if not creds.valid:
+        raise HTTPException(status_code=HTTPStatus.UNAUTHORIZED, detail="Gmail authorization expired; please re-authorize")
+    return await asyncio.to_thread(build, "gmail", "v1", credentials=creds)
+
+
+async def get_gmail_service(inbox: InboxContext = Depends(get_inbox_context)) -> Resource:
+    return await build_gmail_service(inbox.inbox_id, inbox.email)

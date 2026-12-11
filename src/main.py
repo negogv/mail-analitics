@@ -19,7 +19,6 @@ app.include_router(emailsRouter)
 async def root():
     return JSONResponse(
         {
-            "message": "You're got connection! Sign up on <this endpoint>, get your username, \
-log in to google with your email and send them with each request in headers with X-Username and X-Email headers"
+            "message": "Connected! Use POST /auth/login to sign in with Google, then send the session_secret cookie with authenticated requests."
         }
     )

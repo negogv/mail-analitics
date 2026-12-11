@@ -1,19 +1,17 @@
-import os
 import json
-import shutil
 import hashlib
+from datetime import datetime, timedelta, timezone
+from typing import List, Tuple, Union
+
 import psycopg
 import psycopg.rows
 import redis.asyncio as redis
-from typing import List, Tuple, Union
-from datetime import datetime, timedelta, timezone
-from warnings import deprecated
+from negogv_log import log_exception
 
-from src.methods.crypt import decrypt
 from src.db.models import EncryptedToken
 from src.methods.handle_msgs import GmailMessage
-from src.models import Labels, Message, EmailId, UserContext
-from src.base import DB_URL, lg, log_exception, REDIS_HOST, REDIS_PORT, REDIS_DB, PROJ_ROOT, TOKEN
+from src.models import Labels, Message, EmailId, InboxContext
+from src.base import DB_URL, lg, REDIS_HOST, REDIS_PORT, REDIS_DB
 
 
 # &============================================ User =============================================
@@ -24,9 +22,11 @@ async def get_user_id_by_email(email: str) -> int | None:
         async with conn.cursor() as cur:
             await cur.execute(
                 """
+                SELECT owner_id FROM inboxes WHERE email = %s
+                UNION
                 SELECT id FROM users WHERE email = %s;
                 """,
-                (email,),
+                (email, email),
             )
             if row := await cur.fetchone():
                 return row[0]
@@ -43,6 +43,34 @@ async def get_inbox_id_by_email(email: str, owner_id: int) -> int | None:
             )
             if row := await cur.fetchone():
                 return row[0]
+
+
+async def get_inboxes_by_user(user_id: int) -> list[tuple[int, str]]:
+    async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT id, email FROM inboxes WHERE owner_id = %s ORDER BY id;",
+                (user_id,),
+            )
+            return await cur.fetchall()
+
+
+async def get_user_inbox(user_id: int, email: str | None = None) -> tuple[int, str] | None:
+    query = """
+        SELECT i.id, i.email FROM inboxes i
+        JOIN users u ON u.id = i.owner_id
+        WHERE i.owner_id = %s
+    """
+    params = [user_id]
+    if email is not None:
+        query += " AND i.email = %s"
+        params.append(email)
+    query += " ORDER BY (i.email = u.email) DESC, i.id LIMIT 1"
+
+    async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(query, params)
+            return await cur.fetchone()
 
 
 async def insert_user(email: str, conn: psycopg.AsyncConnection | None = None) -> int:
@@ -182,21 +210,21 @@ async def insert_session(secret_hash: str, user_id: int, expires_at: datetime | 
         expires_at = datetime.now(timezone.utc) + timedelta(hours=24.0)
     if conn is None:
         async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
-            return await insert_session(secret_hash, user_id, expires_at, conn)
+            await insert_session(secret_hash, user_id, expires_at, conn)
+        expires_in = int((expires_at - datetime.now(timezone.utc)).total_seconds())
+        if expires_in > 0:
+            await redis_save(
+                f"session:{secret_hash}",
+                json.dumps({"user_id": user_id, "expires_at": expires_at.isoformat()}),
+                expires_in,
+            )
+        return
     async with conn.cursor() as cur:
         await cur.execute(
             """
             INSERT INTO sessions (secret_hash, user_id, expires_at) VALUES (%s, %s, %s);
             """,
             (secret_hash, user_id, expires_at),
-        )
-
-    expires_in = int((expires_at - datetime.now(timezone.utc)).total_seconds())
-    if expires_in > 0:
-        await redis_save(
-            f"session:{secret_hash}",
-            json.dumps({"user_id": user_id, "expires_at": expires_at.isoformat()}),
-            expires_in,
         )
 
 
@@ -243,107 +271,13 @@ async def get_active_session_user_id(session_secret: str) -> int | None:
     return user_id
 
 
-# &============================================ old token logic =============================================
+async def delete_session(secret_hash: str) -> None:
+    async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("DELETE FROM sessions WHERE secret_hash = %s;", (secret_hash,))
 
-
-@deprecated("Legacy UserContext token logic: use save_token with EncryptedToken instead")
-async def save_token_old(user_context: UserContext, encrypted_token: str) -> bool:
-    try:
-        async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(
-                    """
-                    INSERT INTO tokens (username, email, token_json) VALUES (%s, %s, %s);
-                    """,
-                    (user_context.username, user_context.email, encrypted_token),
-                )
-        return True
-    except Exception as e:
-        lg.error(f"Error saving token for user {user_context.username}")
-        log_exception(e)
-        return False
-
-
-@deprecated("Legacy UserContext token logic: writes the decrypted token to a file; use retrieve_token with an inbox email instead")
-async def retrieve_token_old(user_context: UserContext) -> bool:
-    """
-    Retrieves token from Postgres, saves it to Redis, and writes the decrypted token to token.json.
-
-    Returns: bool - True if token was retrieved from DB, False if not
-    """
-    try:
-        encrypted_token = None
-        async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(
-                    "SELECT token_json FROM tokens WHERE username = %s AND email = %s LIMIT 1;",
-                    (user_context.username, user_context.email),
-                )
-                row = await cur.fetchone()
-                if row:
-                    encrypted_token = row[0]
-
-        if not encrypted_token:
-            return False
-
-        # Save to Redis
-        redis_key = f"token:{user_context.username}:{user_context.email}"
-        await redis_save(redis_key, encrypted_token)
-
-        filepath = save_token_file(user_context, encrypted_token)
-
-        redis_path_key = f"path:{user_context.username}:{user_context.email}"
-        await redis_save(redis_path_key, filepath)
-
-        set_current_token(filepath)
-
-        return True
-    except Exception as e:
-        lg.error(f"Error retrieving and saving token for user {user_context.username}")
-        log_exception(e)
-        return False
-
-
-@deprecated("Legacy file-based token logic: writes the decrypted token to a file on disk")
-def save_token_file(uctx: UserContext, encrypted_token: str):
-    decrypted_token = decrypt(encrypted_token)
-
-    filepath = os.path.join(PROJ_ROOT, "current_tokens", uctx.username, "token.json")
-    os.makedirs(os.path.dirname(filepath), exist_ok=True)
-    with open(filepath, "w") as f:
-        f.write(decrypted_token)
-    return filepath
-
-
-@deprecated("Legacy UserContext token logic: checks the old token schema by username and email")
-async def check_token_exists(user_context: UserContext) -> bool:
-    """Checks if a token exists for the given user_context in both Postgres and Redis."""
-    try:
-        # Check in Postgres
-        postgres_exists = False
-        async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(
-                    "SELECT EXISTS(SELECT 1 FROM tokens WHERE username = %s AND email = %s);",
-                    (user_context.username, user_context.email),
-                )
-                row = await cur.fetchone()
-                if row:
-                    postgres_exists = row[0]
-
-        if not postgres_exists:
-            return False
-
-        # Check in Redis
-        redis_key = f"token:{user_context.username}:{user_context.email}"
-        async with redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=REDIS_DB) as client:
-            redis_exists = await client.exists(redis_key)
-
-        return bool(redis_exists)
-    except Exception as e:
-        lg.error(f"Error checking token existence for user {user_context.username}")
-        log_exception(e)
-        return False
+    async with redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=REDIS_DB) as client:
+        await client.delete(f"session:{secret_hash}")
 
 
 async def redis_save(key: str, value: str, expire: int | None = None) -> bool:
@@ -369,27 +303,26 @@ async def redis_retrieve(key: str) -> bytes | str | None:
         return None
 
 
-@deprecated("Legacy UserContext token logic")
-async def redis_retrieve_path(user_context: UserContext) -> bytes | str | None:
-    async with redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=REDIS_DB) as client:
-        return await client.get(f"path:{user_context.username}:{user_context.email}")
-
-
-@deprecated("Legacy UserContext token logic")
-async def redis_retrieve_token(user_context: UserContext) -> bytes | str | None:
-    async with redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=REDIS_DB) as client:
-        return await client.get(f"token:{user_context.username}:{user_context.email}")
-
-
-@deprecated("Legacy file-based token logic: overwrites the shared TOKEN file with the given token path")
-def set_current_token(token_path: str):
-    shutil.move(token_path, TOKEN)
-
-
 # &============================================ Messages =============================================
 
 
-async def save_msg_ids(message_id: str, user_context: UserContext, labels: list[Labels] = []) -> bool:
+async def get_unsynced_msg_ids(inbox_id: int) -> list[str]:
+    async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT eid.messageid FROM email_ids eid
+                WHERE eid.inbox_id = %s AND NOT EXISTS (
+                    SELECT 1 FROM emails e
+                    WHERE e.inbox_id = eid.inbox_id AND e.id = eid.messageid
+                );
+                """,
+                (inbox_id,),
+            )
+            return [row[0] for row in await cur.fetchall()]
+
+
+async def save_msg_ids(message_id: str, inbox: InboxContext, labels: list[Labels] = []) -> bool:
     """Saves a message ID and its metadata to the email_ids table."""
     created = datetime.now(timezone.utc)
     try:
@@ -397,17 +330,18 @@ async def save_msg_ids(message_id: str, user_context: UserContext, labels: list[
             async with conn.cursor() as cur:
                 await cur.execute(
                     """
-                    INSERT INTO email_ids (created, account, email, labels, messageId)
-                    VALUES (%s, %s, %s, %s, %s)
-                    ON CONFLICT (messageId) DO UPDATE SET
+                    INSERT INTO email_ids (created, inbox_id, email, labels, messageId)
+                    SELECT %s, i.id, i.email, %s, %s
+                    FROM inboxes i
+                    WHERE i.id = %s AND i.owner_id = %s
+                    ON CONFLICT (inbox_id, messageId) DO UPDATE SET
                         created = EXCLUDED.created,
-                        account = EXCLUDED.account,
                         email = EXCLUDED.email,
                         labels = EXCLUDED.labels;
                     """,
-                    (created, user_context.username, user_context.email, labels, message_id),
+                    (created, labels, message_id, inbox.inbox_id, inbox.user_id),
                 )
-        return True
+                return cur.rowcount > 0
     except Exception as e:
         lg.error(f"Error saving to email_ids {message_id}")
         log_exception(e)
@@ -415,27 +349,26 @@ async def save_msg_ids(message_id: str, user_context: UserContext, labels: list[
 
 
 async def get_msg_ids(
-    account: str | None = None,
+    user_id: int,
     email: str | None = None,
     labels: List[str] | None = None,
-) -> List[dict] | None:
-    """Retrieves all rows from email_ids with optional filters for account, email, and labels."""
-    query = "SELECT * FROM email_ids"
-    params = []
-    where = []
+) -> List[EmailId] | None:
+    """Retrieves message IDs only from inboxes belonging to the authenticated user."""
+    query = """
+        SELECT eid.created, eid.inbox_id, eid.email, eid.labels,
+               eid.messageid AS "messageId"
+        FROM email_ids eid
+        JOIN inboxes i ON i.id = eid.inbox_id
+        WHERE i.owner_id = %s
+    """
+    params = [user_id]
 
-    if account:
-        where.append("account = %s")
-        params.append(account)
     if email:
-        where.append("email = %s")
+        query += " AND i.email = %s"
         params.append(email)
     if labels:
-        where.append("labels @> %s")
+        query += " AND eid.labels @> %s"
         params.append(labels)
-
-    if where:
-        query += " WHERE " + " AND ".join(where)
 
     try:
         instances = []
@@ -452,13 +385,13 @@ async def get_msg_ids(
         return
 
 
-async def save_message(message: Message, usr_ctx: UserContext) -> Message | None:
+async def save_message(message: Message, inbox: InboxContext) -> Message | None:
     """Saves a Message model instance and its parsed headers/metadata to the emails table."""
     try:
         gmail_msg = GmailMessage(message)
         name, email = gmail_msg.get_sender()
         subject = gmail_msg.get_subject()
-        received_email = usr_ctx.email
+        received_email = inbox.email
 
         internal_date = message.internal_date or None
 
@@ -469,11 +402,14 @@ async def save_message(message: Message, usr_ctx: UserContext) -> Message | None
                 await cur.execute(
                     """
                     INSERT INTO emails (
-                        id, label_ids, payload, internal_date,
+                        inbox_id, id, label_ids, payload, internal_date,
                         received_email, sender_email, sender_name, subject,
                         additional
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (id) DO UPDATE SET
+                    )
+                    SELECT i.id, %s, %s, %s, %s, i.email, %s, %s, %s, %s
+                    FROM inboxes i
+                    WHERE i.id = %s AND i.owner_id = %s
+                    ON CONFLICT (inbox_id, id) DO UPDATE SET
                         label_ids = EXCLUDED.label_ids,
                         payload = EXCLUDED.payload,
                         internal_date = EXCLUDED.internal_date,
@@ -488,13 +424,16 @@ async def save_message(message: Message, usr_ctx: UserContext) -> Message | None
                         message.label_ids,
                         json.dumps(message.payload.model_dump()),
                         internal_date,
-                        received_email,
                         email,
                         name,
                         subject,
                         json.dumps(additional),
+                        inbox.inbox_id,
+                        inbox.user_id,
                     ),
                 )
+                if cur.rowcount == 0:
+                    return None
 
         message.received_email = received_email
         message.sender_email = email
@@ -513,20 +452,23 @@ async def save_message(message: Message, usr_ctx: UserContext) -> Message | None
         return None
 
 
-async def get_msg(message_id: str) -> Union[Message, None]:
+async def get_msg(user_id: int, message_id: str) -> Union[Message, None]:
     """Retrieves a Message model instance from the emails table by its ID."""
     try:
         async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
                     """
-                    SELECT id, label_ids, payload, internal_date, 
-                           received_email, sender_email, sender_name, subject, 
-                           additional
-                    FROM emails 
-                    WHERE id = %s
+                    SELECT e.id, e.label_ids, e.payload, e.internal_date,
+                           e.received_email, e.sender_email, e.sender_name, e.subject,
+                           e.additional
+                    FROM emails e
+                    JOIN inboxes i ON i.id = e.inbox_id
+                    WHERE i.owner_id = %s AND e.id = %s
+                    ORDER BY e.inbox_id
+                    LIMIT 1
                     """,
-                    (message_id,),
+                    (user_id, message_id),
                 )
                 row = await cur.fetchone()
                 if row:
@@ -548,24 +490,24 @@ async def get_msg(message_id: str) -> Union[Message, None]:
     return None
 
 
-async def get_unsubscribe_msgs(account: str, email: str | None = None, oldest: datetime | None = None) -> List[Message]:
+async def get_unsubscribe_msgs(user_id: int, email: str | None = None, oldest: datetime | None = None) -> List[Message]:
     # TODO
     """Retrieves all messages that have a header with name 'List-Unsubscribe'."""
-    params = [account]
+    params = [user_id]
     query = """
     SELECT e.id, e.label_ids, e.payload, e.internal_date,
            e.received_email, e.sender_email, e.sender_name, e.subject,
            e.additional
     FROM emails e
-    JOIN email_ids id ON e.id = id.messageId
-    WHERE id.account = %s AND EXISTS (
+    JOIN inboxes i ON i.id = e.inbox_id
+    WHERE i.owner_id = %s AND EXISTS (
         SELECT 1 FROM jsonb_array_elements(e.payload->'headers') h
         WHERE LOWER(h->>'name') = 'list-unsubscribe'
     )
     """
 
     if email:
-        query += " AND id.email = %s"
+        query += " AND i.email = %s"
         params.append(email)
 
     if oldest:
@@ -600,7 +542,7 @@ async def get_unsubscribe_msgs(account: str, email: str | None = None, oldest: d
 
 
 async def get_user_emails(
-    username: str,
+    user_id: int,
     email: str | None = None,
     sender_email: str | None = None,
     sender_name: str | None = None,
@@ -610,11 +552,17 @@ async def get_user_emails(
     limit: int = 50,
 ) -> List[dict]:
     """Retrieves emails matching various filter conditions for a specific account."""
-    query = "SELECT id, label_ids, internal_date, received_email, sender_email, subject, additional FROM emails WHERE id IS NOT NULL"
-    params = []
+    query = """
+        SELECT e.id, e.label_ids, e.internal_date, e.received_email,
+               e.sender_email, e.subject, e.additional
+        FROM emails e
+        JOIN inboxes i ON i.id = e.inbox_id
+        WHERE i.owner_id = %s
+    """
+    params = [user_id]
 
     if email:
-        query += " AND received_email = %s"
+        query += " AND i.email = %s"
         params.append(email)
 
     if sender_email:
@@ -650,6 +598,26 @@ async def get_user_emails(
                     instances.append(row)
         return instances
     except Exception as e:
-        lg.error(f"Error fetching emails for account {username}")
+        lg.error(f"Error fetching emails for user {user_id}")
         log_exception(e)
         return []
+
+
+async def get_emails_for_analytics(user_id: int, inbox_emails: list[str] | None = None) -> list[dict]:
+    query = """
+        SELECT e.id, e.label_ids, e.payload, e.internal_date,
+               e.received_email, e.sender_email, e.sender_name, e.subject,
+               e.additional
+        FROM emails e
+        JOIN inboxes i ON i.id = e.inbox_id
+        WHERE i.owner_id = %s
+    """
+    params = [user_id]
+    if inbox_emails is not None:
+        query += " AND i.email = ANY(%s)"
+        params.append(inbox_emails)
+
+    async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
+        async with conn.cursor(row_factory=psycopg.rows.dict_row) as cur:
+            await cur.execute(query, params)
+            return await cur.fetchall()
