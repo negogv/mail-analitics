@@ -28,6 +28,9 @@ dependencies = [
     "scikit-learn>=1.9.1",
     "uvicorn>=0.48.0",
 ]
-[tool.ruff.lint]
+
+[tool.ruff]
 extend = "/home/negogv/.config/ruff/ruff.toml"
+
+[tool.ruff.lint]
 ignore = ["E265"]
