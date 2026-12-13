@@ -1,232 +1,107 @@
-# Gmail-Manal API (Gmail Mail Analytics)
+# Gmail-Manal · Gmail Mail Analytics
 
 [![Python](https://img.shields.io/badge/Python-3.14%2B-blue?logo=python&logoColor=white)](https://python.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.136%2B-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15%2B-4169E1?logo=postgresql&logoColor=white)](https://www.postgresql.org)
 [![Redis](https://img.shields.io/badge/Redis-8.0%2B-DC382D?logo=redis&logoColor=white)](https://redis.io)
+[![pandas](https://img.shields.io/badge/pandas-3.1%2B-150458?logo=pandas&logoColor=white)](https://pandas.pydata.org)
 [![uv](https://img.shields.io/badge/Package%20Manager-uv-blueviolet)](https://github.com/astral-sh/uv)
 
-**Gmail-Manal** (abbreviated from *Gmail Mail Analytics*) is a robust self-hosted API and analysis pipeline designed to sync your Gmail mailboxes and generate high-value, actionable insights. By downloading metadata and payload details, this system securely caches token contexts and indexes mail contents, paving the way for multi-mailbox common sender analysis, volume tracking, and intelligent newsletter unsubscribe recommendations.
+Which subscriptions do you usually leave unread? Which senders reach both your personal and work inboxes? Gmail-Manal is a local terminal app that answers those questions across linked Gmail accounts. Select a sender to inspect the numbers, find the message in Gmail, or follow its unsubscribe link.
 
----
+## A look at the terminal report
 
-## 🗺️ Architecture Overview
+**Subscriptions to review** ranks senders by the percentage of stored messages marked as read. Here’s an example with fictional data.
 
-The system operates via a backend API (FastAPI) interacting with Google's Gmail API, local encrypted storages (PostgreSQL/Redis), and a Pandas-based analytics pipeline.
+|   # | Sender                             | Received | Marked as read | Read rate |
+| --: | ---------------------------------- | -------: | -------------: | --------: |
+|   1 | Weekly Deals · deals@example.com   |       12 |              1 |     8.33% |
+|   2 | City Guide · guide@example.com     |        8 |              2 |    25.00% |
+|   3 | Python Digest · digest@example.com |       10 |              9 |    90.00% |
 
-```mermaid
-graph TD
-    Client[Client / Consumer] -->|API Requests with Session Cookie| API[FastAPI Server]
-    API -->|OAuth Handshake| GCP[Google Gmail API]
-    GCP -->|OAuth Tokens| API
-    
-    %% Storage & Encryption
-    API -->|Fernet Encrypted Tokens| DB[(PostgreSQL)]
-    API -->|Cache Session Hashes and Encrypted OAuth Tokens| Cache[(Redis)]
-    
-    %% Email Syncing
-    API -->|Fetch IDs & Messages| GCP
-    API -->|Ingest Message Headers / Payloads| DB
-    
-    %% Analytics
-    DB -->|Read Emails Data| Pandas[Pandas & NumPy Analytics]
-    Pandas -->|Format Reports / Tables| CLI[Rich Console UI]
-    Pandas -->|Expose Data| API
-```
+Select **1** to see how many linked inboxes received Weekly Deals, open a Gmail search, or follow an unsubscribe link when the sender provides one. The app detects subscription senders using the `List-Unsubscribe` header. It then counts all stored messages matching those sender names, groups them by name and address, and lists groups with at least four messages. A message counts as read when its stored Gmail labels omit `UNREAD`.
 
----
+- **Senders shared across inboxes** shows which senders reach at least two linked addresses and lists the inboxes that received their messages.
+- **My Profile** shows the stored message count, last update, and latest sender for each inbox. From here you can import a chosen number of additional messages, link another account, or unlink an inbox and delete its locally stored mail.
 
-## ✨ Key Features
+## How it works
 
-- **Secure Google OAuth2 Engine**: Seamless authentication flow. Google OAuth refresh tokens are encrypted using **Fernet (Symmetric Encryption)** before database insertion and cached temporarily in Redis for minimal footprint.
-- **Auto-Sync Engine**: Dynamic fetching of recent emails (Inbox & Sent) using `newer_than:{num_days}d` queries to optimize bandwidth. Includes a background sync script (`sync_unsynced_details`) to pull missing email payload contents.
-- **Smart Newsletter Identification**: Analyzes headers for the standard `List-Unsubscribe` metadata, cross-references reading patterns, and automatically determines newsletter stats.
-- **Unsubscribe Recommendations**: Calculates read percentages per newsletter and highlights low-engagement subscriptions (e.g., read rate < 100%, total received ≥ 4) with direct unsubscribe links.
-- **Multi-Account Intersection**: Identifies "Common Senders" targeting two or more of your configured mailboxes, mapping overlap across aliases.
-- **Flexible Emails Query API**: Comprehensive filters to search ingested mail logs by labels, receiver email, sender address, date ranges (ISO-8601/YYYY-MM-DD), and limit offsets.
+| Component                                | Role                                                                                                                                                                                         |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [Terminal client](main.py)               | Rich renders the menus and sender tables. The client calls the local API for sign-in, inbox management, and imports. It reads profile statistics and report data from PostgreSQL.            |
+| [Gmail sync](src/methods/request_api.py) | Google OAuth grants read-only Gmail access. The count-based import pages through Gmail message IDs and skips messages already stored for the selected inbox.                                 |
+| [Storage](src/db/queries.py)             | PostgreSQL ties each message to its inbox and each inbox to its owner. The inbox ID and Gmail message ID form a composite key. Redis caches encrypted OAuth credentials and session lookups. |
+| [Authentication](src/api/auth.py)        | OAuth tokens are encrypted with Fernet before storage. The terminal saves the application session token in the system keyring, and the server stores its SHA-256 hash.                       |
+| [Reports](src/analytics.py)              | pandas groups stored messages by sender and inbox to calculate read rates and identify overlap between accounts.                                                                             |
 
----
+## Run locally
 
-## 🛠️ Tech Stack
+The terminal and API run on the same machine. You’ll need Python 3.14+, uv, PostgreSQL with an empty database, Redis, OpenSSL, and a working system keyring. Run the commands below from the repository root.
 
-- **Core Framework**: [FastAPI](https://fastapi.tiangolo.com/) & [Uvicorn](https://www.uvicorn.org/) for high-performance async web interfaces.
-- **Data Engineering**: [Pandas](https://pandas.pydata.org/) and [NumPy](https://numpy.org/) for fast analytical aggregations.
-- **Database**: [PostgreSQL](https://www.postgresql.org/) (driver: `psycopg` 3.x with async connection pooling).
-- **Caching**: [Redis](https://redis.io/) via `redis-py` async clients.
-- **Security**: [Cryptography](https://cryptography.io/en/latest/) (Fernet symmetric key encryption) and [Python-Jose](https://github.com/mpdavis/python-jose).
-- **Terminal Visualization**: [Rich](https://github.com/Textualize/rich) for elegant CLI tables and status logs.
-- **Package Manager**: [uv](https://github.com/astral-sh/uv) (Extremely fast Python package installer and resolver).
+### 1. Configure Gmail and the application
 
----
+Enable the Gmail API in a Google Cloud project, configure the OAuth consent screen, and create a **Desktop app** OAuth client. If the project is in testing, add the Gmail account you’ll use as a test user. Download the client JSON as `credentials.json`. Sign-in opens your browser and uses local port `9000` for the callback.
 
-## 📂 Project Structure
-
-```text
-├── src/
-│   ├── api/              # FastAPI Router endpoints
-│   │   ├── auth.py       # User registration, OAuth credentials, and sessions
-│   │   ├── emails.py     # Email filtering and query endpoint
-│   │   └── routers.py    # Google auth & inbox/sent sync triggers
-│   ├── db/               # PostgreSQL & Redis access queries
-│   │   ├── sql-queries/  # SQL table initialization and GIN indexes
-│   │   └── queries.py    # Database execution handlers
-│   ├── methods/          # Core Gmail and crypt methods
-│   │   ├── crypt.py      # Fernet encryption/decryption utilities
-│   │   ├── handle_msgs.py# Gmail message MIME parser (base64 decoders)
-│   │   ├── request_api.py# Direct Google Client actions (fetch list/messages)
-│   │   └── send.py       # (Optional) Test mail sending client
-│   ├── analytics.py      # Pandas & Rich terminal analytics client
-│   ├── base.py           # Settings, session/inbox dependencies, and in-memory Gmail clients
-│   ├── main.py           # FastAPI entrypoint
-│   └── models.py         # Pydantic schemas (MIME payloads, authenticated inbox contexts)
-├── pyproject.toml        # Ruff linting rules & package dependencies
-├── uv.lock               # Lockfile for reproducible builds
-├── quickstart.py         # Offline token/label diagnostic script
-└── .env                  # Environment configuration file (secrets)
-```
-
----
-
-## 🗄️ Database Schema
-
-The service relies on six main tables in PostgreSQL. Inbox ownership connects stored messages and OAuth credentials to application users.
-
-### Tables
-
-1. **`users`**
-   - Stores the user's ID and primary email address.
-2. **`sessions`**
-   - Stores SHA-256 session-secret hashes, user IDs, creation times, and expiration times. Raw session secrets are sent only in the browser cookie.
-3. **`inboxes`**
-   - Maps each unique Gmail address to its owning user through `owner_id`.
-4. **`tokens`**
-   - Stores encrypted OAuth access and refresh tokens, scopes, and expiration times for each inbox. Redis caches the encrypted model under `token:{inbox_email}`.
-5. **`email_ids`**
-   - Tracks Gmail message IDs and labels per `inbox_id`, with an ownership relationship to `inboxes`.
-6. **`emails`**
-   - Contains parsed messages, JSONB payloads, dates, and sender metadata, linked to the corresponding inbox and message ID. Queries restrict results to inboxes owned by the authenticated user.
-
-### Performance Indexing
-
-A GIN index is applied on the payload JSONB tree inside the `emails` table to perform rapid nested property matches (e.g., checking `List-Unsubscribe` headers):
-
-```sql
-CREATE INDEX idx_messages_payload ON emails USING GIN (payload);
-```
-
----
-
-## 🚀 Getting Started
-
-### 1. Prerequisites
-
-- **Python**: `>=3.14`
-- **PostgreSQL**: Local or cloud instance running.
-- **Redis**: Running local instance.
-- **Google Cloud Console**:
-  1. Create a GCP Project.
-  2. Enable the **Gmail API** under APIs & Services.
-  3. Create an **OAuth Client ID** with application type *Desktop* for the current local callback flow.
-  4. Download the credentials json file, rename it to `credentials.json`, and place it in the root folder of this project.
-
-### 2. Installation
-
-We recommend using [uv](https://github.com/astral-sh/uv) for lightning-fast setup.
+Install the locked dependencies and generate a Fernet key.
 
 ```bash
-# Clone the repository
-git clone https://github.com/your-username/mail-analitics.git
-cd mail-analitics
-
-# Create virtual env and install dependencies using uv
-uv venv
-source .venv/bin/activate
-uv pip install -e .
+uv sync --locked
+uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 ```
 
-### 3. Database Initialization
+Create a local `.env` with these settings. Use the client ID and secret from the downloaded JSON and paste the generated Fernet key into `ENCRYPTION_KEY`. The two keyring settings name the entry where the terminal saves your session.
 
-Run the SQL migration script located in the database folder:
-
-```bash
-psql -U <postgres_user> -d <database_name> -f src/db/sql-queries/create-tables.sql
-psql -U <postgres_user> -d <database_name> -f src/db/sql-queries/indexes.sql
-```
-
-For an existing database using the legacy `email_ids.account` schema, run `src/db/sql-queries/backfill_inboxes.sql` before starting the updated API. Existing message email addresses must already have corresponding rows in `inboxes`; the migration preserves ownership through those rows.
-
-### 4. Configuration
-
-Create a `.env` file in the root folder:
-
-```ini
-CREDENTIALS="/absolute/path/to/mail-analitics/credentials.json"
-CLIENT_ID="your-google-oauth-client-id"
-CLIENT_SECRET="your-google-oauth-client-secret"
-LOGS="/absolute/path/to/mail-analitics/.logs"
-DB_URL="postgresql://<db_user>:<db_pass>@127.0.0.1:5432/<db_name>"
-REDIS_HOST="127.0.0.1"
+```dotenv
+CREDENTIALS=./credentials.json
+CLIENT_ID=<google-client-id>
+CLIENT_SECRET=<google-client-secret>
+ENCRYPTION_KEY=<generated-fernet-key>
+LOGS=./.logs
+DB_URL=postgresql://<user>:<password>@127.0.0.1:5432/<database>
+REDIS_HOST=127.0.0.1
 REDIS_PORT=6379
-REDIS_DB_NUM="1"
-
-# Fernet key (Generate one using: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
-ENCRYPTION_KEY="your-fernet-encryption-key"
-
-# Sample emails for local analytics run
-EMAIL_1="example1@gmail.com"
-EMAIL_2="example2@gmail.com"
-EMAIL_3="example3@gmail.com"
+REDIS_DB_NUM=1
+ROOT_URL=https://127.0.0.1:8000
+KEYRING_SERVICE=gmail-manal
+SESSION_SECRET_KEY=local-session
 ```
 
----
+### 2. Initialize storage and local HTTPS
 
-## 🖥️ Usage
-
-### Running the API Server
-
-Start the development server using Uvicorn:
+Run the following against the same database as `DB_URL`, substituting your connection URL in the first line.
 
 ```bash
-uvicorn src.main:app --reload
+export DB_URL='postgresql://<user>:<password>@127.0.0.1:5432/<database>'
+psql "$DB_URL" -v ON_ERROR_STOP=1 -f src/db/sql-queries/create-tables.sql
+psql "$DB_URL" -v ON_ERROR_STOP=1 -f src/db/sql-queries/indexes.sql
 ```
 
-You can access the interactive documentation at `http://127.0.0.1:8000/docs`.
+For an existing installation with the legacy email schema, link its stored email addresses to inboxes before running the [inbox migration](src/db/sql-queries/backfill_inboxes.sql).
 
-Call `POST /auth/login` to complete Google OAuth and receive an `HttpOnly`, `Secure`, `SameSite=Lax` `session_secret` cookie. Use HTTPS for authenticated API requests so the browser sends this cookie. The current OAuth helper runs a local callback server on port `9000`, so authorization is intended for a local installation. Credentials refresh in memory and persist encrypted in PostgreSQL and Redis; API flows do not create decrypted token files.
-
-### Running Local Analytics
-
-To process the ingested database contents and output the terminal dashboard directly, run:
+Generate the local certificate at the path the terminal client trusts.
 
 ```bash
-python src/analytics.py
+mkdir -p .certificates
+openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout .certificates/manal-local.key -out .certificates/manal-local.crt \
+  -days 30 -subj "/CN=localhost" \
+  -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
 ```
 
-This prints beautifully formatted Rich terminal tables detailing:
+### 3. Start the API and terminal
 
-- Identified **Unsubscribe Links** for active newsletters.
-- **Newsletter Unsubscribe Recommendations** showing subscription frequency vs. read-percentages.
-- **Common Senders** spanning across multiple linked mail accounts.
+Start the API in one terminal.
 
----
+```bash
+uv run uvicorn src.run_server:app --ssl-keyfile .certificates/manal-local.key --ssl-certfile .certificates/manal-local.crt
+```
 
-## 📡 API Endpoints Reference
+In a second terminal, start the client.
 
-Protected routes use the `session_secret` cookie established by `POST /auth/login`. Missing, invalid, or expired sessions return `401` and clear the cookie. Inbox synchronization accepts an optional `email` query parameter selecting one of the user's linked inboxes; omitting it selects the primary inbox. Email queries can span all owned inboxes. `PATCH /auth/gtoken` can reauthorize an owned inbox or link an additional Gmail address; an address owned by another user returns `409`.
+```bash
+uv run python main.py
+```
 
-| Method | Endpoint | Description | Query Parameters |
-| :--- | :--- | :--- | :--- |
-| **GET** | `/` | Connectivity verification check. | None |
-| **POST** | `/auth/login` | Signs in with Google and creates an application session. | None |
-| **PATCH** | `/auth/gtoken` | Reauthorizes an owned inbox or links another Gmail inbox. | None |
-| **GET** | `/auth/check` | Validates the session and returns the user ID and owned inboxes. | None |
-| **POST** | `/auth/logout` | Revokes the session in PostgreSQL and Redis and clears the cookie. | None |
-| **PATCH** | `/update/inbox` | Syncs inbox emails for a specified history scope. | `email`, `days` (Default: `30`) |
-| **PATCH** | `/update/sent` | Syncs sent emails history and runs background detailed sync. | `email`, `days` (Default: `30`) |
-| **GET** | `/emails` | Fetches filtered list of ingested email payloads. | `email`, `sender_email`, `sender_name`, `label`, `from_date`, `to_date`, `limit` (Default: `20`, Max: `150`) |
+Sign in with Google, open **My Profile → Add more emails to database**, choose an inbox, and enter a message count. Return to **Subscriptions to review table** to inspect the results. To explore shared senders, link a second inbox from **My Profile** and import messages for it too.
 
----
-
-## 🔒 License
-
-This project is open-source. See [LICENSE](LICENSE) details.
+The API also supports time-based inbox and sent-mail sync, plus message queries filtered by inbox, sender, label, and date. Explore the routes in the [local API docs](https://127.0.0.1:8000/docs).

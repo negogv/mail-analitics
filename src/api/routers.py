@@ -1,11 +1,10 @@
 import hashlib
 from http import HTTPStatus
-from typing import Optional
+from typing import Annotated, Optional
 
 import psycopg
-
-from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Query, Request
+from fastapi.responses import JSONResponse, Response
 from googleapiclient.discovery import Resource
 from googleapiclient.errors import HttpError
 from negogv_log import log_exception
@@ -13,15 +12,17 @@ from negogv_log import log_exception
 from src.api.auth import login_user, reg_user, start_new_session
 from src.base import get_current_user_id, get_gmail_service, get_inbox_context, lg
 from src.db.queries import (
+    delete_inbox,
     delete_session,
     get_active_session_user_id,
     get_inbox_id_by_email,
     get_inboxes_by_user,
+    get_login_account,
     get_user_id_by_email,
     insert_inbox,
     save_token,
 )
-from src.methods.request_api import google_auth, retrieve_msg_list, sync_unsynced_details, update_msgs_list
+from src.methods.request_api import add_inbox_emails, google_auth, retrieve_msg_list, sync_unsynced_details, update_msgs_list
 from src.models import InboxContext
 
 # &============================================ Update emails_ids table =============================================
@@ -52,6 +53,23 @@ async def update_inbox(
         return JSONResponse({"message": "Unknown error occurred"}, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
 
 
+@updateRouter.patch("/inbox/add", response_class=JSONResponse)
+async def add_emails_to_inbox(
+    limit: Annotated[int, Query(gt=0)],
+    inbox: InboxContext = Depends(get_inbox_context),
+    service: Resource = Depends(get_gmail_service),
+) -> JSONResponse:
+    try:
+        complete, added = await add_inbox_emails(service, inbox, limit)
+        if complete:
+            return JSONResponse({"message": "Successfully updated inbox emails!", "numOfMsgs": added}, status_code=HTTPStatus.OK)
+        return JSONResponse({"message": "Unable to update the emails", "numOfMsgs": added}, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
+    except Exception as error:
+        lg.error(f"Couldn't add emails for user {inbox.user_id}")
+        log_exception(error)
+        return JSONResponse({"message": "Unable to update the emails"}, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
+
+
 @updateRouter.patch("/sent", response_class=JSONResponse)
 async def update_sent(
     request: Request,
@@ -65,7 +83,9 @@ async def update_sent(
         if success[0]:
             background_tasks.add_task(sync_unsynced_details, inbox)
             return JSONResponse({"message": "Successfully updated sent emails!", "numOfMsgs": len(success[1])}, status_code=HTTPStatus.OK)
-        return JSONResponse({"message": "Unknown error occurred", "numOfMsgs": len(success[1])}, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
+        return JSONResponse(
+            {"message": "Unknown error occurred", "numOfMsgs": len(success[1])}, status_code=HTTPStatus.INTERNAL_SERVER_ERROR
+        )
     except Exception as e:
         lg.error(f"Couldn't update sent for user {inbox.user_id}")
         log_exception(e)
@@ -86,14 +106,15 @@ async def login(request: Request):
                 return JSONResponse({"message": "Already authorized"}, status_code=HTTPStatus.OK)
 
         creds, usr_email = await google_auth()
-        usr_id = await get_user_id_by_email(usr_email)
-
-        if usr_id is None:
+        account = await get_login_account(usr_email)
+        if account is None:
             token, usr_id = await reg_user(creds, usr_email)
+            await save_token(token)
         else:
-            token = await login_user(creds, usr_email, usr_id)
+            usr_id, inbox_id = account
+            if inbox_id is not None:
+                await save_token(await login_user(creds, usr_email, usr_id))
 
-        await save_token(token)
         session_secret = await start_new_session(usr_id)
 
     except (HttpError, RuntimeError) as error:
@@ -120,7 +141,7 @@ async def login(request: Request):
 @authRouter.patch("/gtoken", response_class=JSONResponse)
 async def patch_gtoken(user_id: int = Depends(get_current_user_id)):
     try:
-        creds, usr_email = await google_auth()
+        creds, usr_email = await google_auth(select_account=True)
         owner_id = await get_user_id_by_email(usr_email)
         if owner_id is not None and owner_id != user_id:
             return JSONResponse({"message": "Inbox belongs to another user"}, status_code=HTTPStatus.CONFLICT)
@@ -149,6 +170,20 @@ async def check_authorization(user_id: int = Depends(get_current_user_id)):
         {"message": "Authorized", "user_id": user_id, "inboxes": [{"inbox_id": inbox_id, "email": email} for inbox_id, email in inboxes]},
         status_code=HTTPStatus.OK,
     )
+
+
+@authRouter.delete("/inboxes/{inbox_id}", status_code=HTTPStatus.NO_CONTENT, response_class=Response)
+async def unlink_inbox(inbox_id: Annotated[int, Path(gt=0)], user_id: int = Depends(get_current_user_id)) -> Response:
+    try:
+        deleted = await delete_inbox(inbox_id, user_id)
+    except Exception as error:
+        lg.error(f"Unable to unlink inbox for user {user_id}")
+        log_exception(error)
+        raise HTTPException(status_code=HTTPStatus.INTERNAL_SERVER_ERROR, detail="Unable to unlink the inbox") from error
+
+    if not deleted:
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail="Inbox not found for this user")
+    return Response(status_code=HTTPStatus.NO_CONTENT)
 
 
 @authRouter.post("/logout", response_class=JSONResponse)

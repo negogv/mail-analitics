@@ -1,14 +1,14 @@
 import asyncio
-from environs import env
 from http import HTTPStatus
+
+from environs import env
 from fastapi import Depends, HTTPException, Query, Request, Response
 from google.auth.exceptions import RefreshError
-from negogv_log import setup_logger
 from google.auth.transport.requests import Request as GoogleRequest
-from googleapiclient.discovery import build, Resource
+from googleapiclient.discovery import Resource, build
+from negogv_log import setup_logger
 
 from src.models import InboxContext
-
 
 env.read_env()
 SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
@@ -22,7 +22,7 @@ REDIS_DB = env.str("REDIS_DB_NUM", "1")
 CLIENT_ID = env.str("CLIENT_ID")
 CLIENT_SECRET = env.str("CLIENT_SECRET")
 
-
+#! specified in main.py
 lg = setup_logger(LOGS)
 
 
@@ -70,9 +70,7 @@ async def build_gmail_service(inbox_id: int, inbox_email: str) -> Resource:
         try:
             await asyncio.to_thread(creds.refresh, GoogleRequest())
         except RefreshError as error:
-            raise HTTPException(
-                status_code=HTTPStatus.UNAUTHORIZED, detail="Gmail authorization expired; please re-authorize"
-            ) from error
+            raise HTTPException(status_code=HTTPStatus.UNAUTHORIZED, detail="Gmail authorization expired; please re-authorize") from error
         await save_token(await EncryptedToken.from_credentials(inbox_id, creds, previous_token=encrypted_token))
 
     if not creds.valid:

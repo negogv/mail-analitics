@@ -1,28 +1,30 @@
 import asyncio
+from typing import List, Tuple, Union
 
-from rich import print
+from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import InstalledAppFlow
+from googleapiclient.discovery import Resource, build
 from negogv_log import log_exception
 from pydantic import ValidationError
-from typing import List, Tuple, Union
-from google.oauth2.credentials import Credentials
-from googleapiclient.discovery import build, Resource
-from google_auth_oauthlib.flow import InstalledAppFlow
+from rich import print
 
-from src.base import CREDENTIALS, build_gmail_service, lg, SCOPES
-from src.models import Message, Labels, InboxContext
-from src.db.queries import get_unsynced_msg_ids, save_msg_ids, save_message
+from src.base import CREDENTIALS, SCOPES, build_gmail_service, lg
+from src.db.queries import get_stored_message_ids, get_unsynced_msg_ids, save_message, save_msg_ids
+from src.models import InboxContext, Labels, Message
 
 
-async def google_auth() -> Tuple[Credentials, str]:
+async def google_auth(*, select_account: bool = False) -> Tuple[Credentials, str]:
     # TODO: why it's local server, change on deploy
     """
     Runs google authorization and saves new token to Postgres and Redis
 
     Returns: Tuple[Credentials, str] - tuple with the credentials and an email for the credentials
     """
+
     def authorize() -> Tuple[Credentials, str]:
         flow = InstalledAppFlow.from_client_secrets_file(CREDENTIALS, SCOPES)
-        usr_creds = flow.run_local_server(port=9000, access_type="offline", prompt="consent")
+        prompt = "select_account consent" if select_account else "consent"
+        usr_creds = flow.run_local_server(port=9000, access_type="offline", prompt=prompt)
         service = build("gmail", "v1", credentials=usr_creds)
         usr_email = service.users().getProfile(userId="me").execute()["emailAddress"]
         if not usr_email:
@@ -32,9 +34,7 @@ async def google_auth() -> Tuple[Credentials, str]:
     return await asyncio.to_thread(authorize)
 
 
-async def update_msgs_list(
-    service: Resource, inbox: InboxContext, labels: List[Labels], num_days: int = 30
-) -> Tuple[bool, List[str]]:
+async def update_msgs_list(service: Resource, inbox: InboxContext, labels: List[Labels], num_days: int = 30) -> Tuple[bool, List[str]]:
     page_token = None
 
     # go thru inbox until end(number of days)
@@ -67,7 +67,7 @@ async def update_msgs_list(
         return (False, msg_ids)
 
 
-async def get_msg(service: Resource, message_id: str, inbox: InboxContext) -> Union[Message, None]:
+async def get_msg(service: Resource, message_id: str, inbox: InboxContext, *, insert_only: bool = False) -> Union[Message, None]:
     """
     Args:
         message_id (str): message id from service.users.messages.list
@@ -81,7 +81,7 @@ async def get_msg(service: Resource, message_id: str, inbox: InboxContext) -> Un
     try:
         msg_inst = Message(**message)
 
-        msg_inst = await save_message(msg_inst, inbox)
+        msg_inst = await save_message(msg_inst, inbox, insert_only=insert_only)
     except ValidationError as val_err:
         lg.error("Failed to validate Message payload")
         lg.debug(f"{message['id']}")
@@ -92,6 +92,35 @@ async def get_msg(service: Resource, message_id: str, inbox: InboxContext) -> Un
         log_exception(exc)
 
     return msg_inst
+
+
+async def add_inbox_emails(service: Resource, inbox: InboxContext, limit: int) -> tuple[bool, int]:
+    labels: list[Labels] = ["INBOX"]
+    added_ids = set()
+    page_token = None
+    while True:
+        request = service.users().messages().list(userId="me", labelIds=labels, maxResults=500, pageToken=page_token)
+        page = await asyncio.to_thread(request.execute)
+        message_ids = [message["id"] for message in page.get("messages", [])]
+        stored_ids = await get_stored_message_ids(inbox, message_ids) if message_ids else set()
+
+        for message_id in message_ids:
+            if message_id in stored_ids or message_id in added_ids:
+                continue
+            if not await save_msg_ids(message_id, inbox, labels):
+                return False, len(added_ids)
+            if await get_msg(service, message_id, inbox, insert_only=True) is None:
+                # Another sync may have stored this message after the page was checked.
+                if message_id in await get_stored_message_ids(inbox, [message_id]):
+                    continue
+                return False, len(added_ids)
+            added_ids.add(message_id)
+            if len(added_ids) == limit:
+                return True, len(added_ids)
+
+        page_token = page.get("nextPageToken")
+        if not page_token:
+            return True, len(added_ids)
 
 
 async def retrieve_msg_list(service: Resource, msg_ids: List[str], inbox: InboxContext):

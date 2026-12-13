@@ -14,6 +14,7 @@ dependencies = [
     "icecream>=2.2.0",
     "joblib>=1.6.0",
     "jose>=1.0.0",
+    "keyring>=25.7.0",
     "matplotlib>=3.11.2",
     "negogv-log>=0.1.7",
     "numpy>=2.4.6",
@@ -33,4 +34,7 @@ dependencies = [
 extend = "/home/negogv/.config/ruff/ruff.toml"
 
 [tool.ruff.lint]
-ignore = ["E265"]
+ignore = [
+    "E262", # no-space-after-inline-comment
+    "E265", # no-space-after-block-comment
+]

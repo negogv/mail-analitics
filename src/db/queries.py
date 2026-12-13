@@ -32,6 +32,22 @@ async def get_user_id_by_email(email: str) -> int | None:
                 return row[0]
 
 
+async def get_login_account(email: str) -> tuple[int, int | None] | None:
+    async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT owner_id, id AS inbox_id FROM inboxes WHERE email = %s
+                UNION ALL
+                SELECT id, NULL FROM users WHERE email = %s
+                ORDER BY inbox_id NULLS LAST
+                LIMIT 1;
+                """,
+                (email, email),
+            )
+            return await cur.fetchone()
+
+
 async def get_inbox_id_by_email(email: str, owner_id: int) -> int | None:
     async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
         async with conn.cursor() as cur:
@@ -50,6 +66,52 @@ async def get_inboxes_by_user(user_id: int) -> list[tuple[int, str]]:
         async with conn.cursor() as cur:
             await cur.execute(
                 "SELECT id, email FROM inboxes WHERE owner_id = %s ORDER BY id;",
+                (user_id,),
+            )
+            return await cur.fetchall()
+
+
+async def delete_inbox(inbox_id: int, owner_id: int) -> bool:
+    async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "DELETE FROM inboxes WHERE id = %s AND owner_id = %s RETURNING email;",
+                (inbox_id, owner_id),
+            )
+            inbox = await cur.fetchone()
+            if inbox is None:
+                return False
+
+        # Keep the inbox locked until its cached credentials have been removed.
+        async with redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=REDIS_DB) as client:
+            await client.delete(f"token:{inbox[0]}")
+    return True
+
+
+async def get_inbox_profile(user_id: int) -> list[tuple[str, datetime | None, int, str | None, datetime | None, list[str] | None]]:
+    async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT i.email, synced.last_update, COALESCE(latest.email_count, 0),
+                       latest.sender_email, latest.internal_date, t.scopes
+                FROM inboxes i
+                LEFT JOIN tokens t ON t.inbox_id = i.id
+                CROSS JOIN LATERAL (
+                    SELECT MAX(eid.created) AS last_update
+                    FROM email_ids eid
+                    WHERE eid.inbox_id = i.id
+                ) synced
+                LEFT JOIN LATERAL (
+                    SELECT e.sender_email, e.internal_date, COUNT(*) OVER () AS email_count
+                    FROM emails e
+                    WHERE e.inbox_id = i.id
+                    ORDER BY e.internal_date DESC NULLS LAST, e.id DESC
+                    LIMIT 1
+                ) latest ON TRUE
+                WHERE i.owner_id = %s
+                ORDER BY i.id;
+                """,
                 (user_id,),
             )
             return await cur.fetchall()
@@ -150,18 +212,18 @@ async def save_token(token: EncryptedToken) -> int:
             )
             row = await cur.fetchone()
             token_id = row[0]  # type: ignore
+            await conn.commit()
 
             await cur.execute(
                 """
-                SELECT email FROM inboxes WHERE id = %s;
+                SELECT email FROM inboxes WHERE id = %s FOR KEY SHARE;
                 """,
                 (token.inbox_id,),
             )
             inbox_row = await cur.fetchone()
-
-    if inbox_row:
-        cached_token = token.model_copy(update={"id": token_id})
-        await redis_save(f"token:{inbox_row[0]}", cached_token.model_dump_json())
+            if inbox_row:
+                cached_token = token.model_copy(update={"id": token_id})
+                await redis_save(f"token:{inbox_row[0]}", cached_token.model_dump_json())
 
     return token_id
 
@@ -175,7 +237,6 @@ async def retrieve_token(inbox_email: str) -> EncryptedToken | None:
         except ValueError:
             lg.warning("Cached token could not be parsed; retrieving it from PostgreSQL")
 
-    token: EncryptedToken | None = None
     async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
         async with conn.cursor() as cur:
             await cur.execute(
@@ -183,7 +244,8 @@ async def retrieve_token(inbox_email: str) -> EncryptedToken | None:
                 SELECT tokens.id, tokens.inbox_id, tokens.token, tokens.refresh_token, tokens.scopes, tokens.expiry
                 FROM tokens
                 JOIN inboxes ON inboxes.id = tokens.inbox_id
-                WHERE inboxes.email = %s;
+                WHERE inboxes.email = %s
+                FOR KEY SHARE OF inboxes;
                 """,
                 (inbox_email,),
             )
@@ -197,9 +259,8 @@ async def retrieve_token(inbox_email: str) -> EncryptedToken | None:
                     expiry=row[5],
                 )
 
-    if token:
-        await redis_save(f"token:{inbox_email}", token.model_dump_json())
-        return token
+                await redis_save(f"token:{inbox_email}", token.model_dump_json())
+                return token
 
 
 # &============================================ Sessions =============================================
@@ -306,6 +367,20 @@ async def redis_retrieve(key: str) -> bytes | str | None:
 # &============================================ Messages =============================================
 
 
+async def get_stored_message_ids(inbox: InboxContext, message_ids: list[str]) -> set[str]:
+    async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT e.id FROM emails e
+                JOIN inboxes i ON i.id = e.inbox_id
+                WHERE i.id = %s AND i.owner_id = %s AND e.id = ANY(%s);
+                """,
+                (inbox.inbox_id, inbox.user_id, message_ids),
+            )
+            return {row[0] for row in await cur.fetchall()}
+
+
 async def get_unsynced_msg_ids(inbox_id: int) -> list[str]:
     async with await psycopg.AsyncConnection.connect(DB_URL) as conn:
         async with conn.cursor() as cur:
@@ -385,7 +460,7 @@ async def get_msg_ids(
         return
 
 
-async def save_message(message: Message, inbox: InboxContext) -> Message | None:
+async def save_message(message: Message, inbox: InboxContext, *, insert_only: bool = False) -> Message | None:
     """Saves a Message model instance and its parsed headers/metadata to the emails table."""
     try:
         gmail_msg = GmailMessage(message)
@@ -417,7 +492,8 @@ async def save_message(message: Message, inbox: InboxContext) -> Message | None:
                         sender_email = EXCLUDED.sender_email,
                         sender_name = EXCLUDED.sender_name,
                         subject = EXCLUDED.subject,
-                        additional = EXCLUDED.additional;
+                        additional = EXCLUDED.additional
+                    WHERE NOT %s;
                     """,
                     (
                         message.id,
@@ -430,6 +506,7 @@ async def save_message(message: Message, inbox: InboxContext) -> Message | None:
                         json.dumps(additional),
                         inbox.inbox_id,
                         inbox.user_id,
+                        insert_only,
                     ),
                 )
                 if cur.rowcount == 0:

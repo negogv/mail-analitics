@@ -5,7 +5,9 @@ import numpy as np
 import pandas as pd
 from environs import env
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
+from rich.text import Text
 
 from src.db.queries import get_emails_for_analytics, get_user_id_by_email
 
@@ -14,6 +16,14 @@ pd.set_option("display.max_rows", None)
 pd.set_option("display.max_columns", None)
 pd.set_option("display.width", 1000)
 pd.set_option("display.max_colwidth", None)
+
+
+def get_message_header(payload: dict, name: str) -> str | None:
+    name = name.casefold()
+    for header in reversed(payload.get("headers") or []):
+        if header["name"].casefold() == name:
+            return header["value"]
+    return None
 
 
 class Analytics:
@@ -28,8 +38,15 @@ class Analytics:
         df = pd.DataFrame(
             rows,
             columns=[
-                "id", "label_ids", "payload", "internal_date", "received_email",
-                "sender_email", "sender_name", "subject", "additional",
+                "id",
+                "label_ids",
+                "payload",
+                "internal_date",
+                "received_email",
+                "sender_email",
+                "sender_name",
+                "subject",
+                "additional",
             ],
         )
         df["internal_date"] = pd.to_datetime(df["internal_date"])
@@ -49,16 +66,10 @@ class Analytics:
 
     def identify_newsletters(self):
         """Returns a DataFrame with Unsubscribe links and corresponding sender names"""
-        payload = self.df["payload"]
-
         data_list = []
-
-        for i in range(len(payload)):
-            headers_df = pd.DataFrame(payload.iloc[i]["headers"])
-
-            result_df = headers_df[headers_df["name"] == "List-Unsubscribe"]
-            if len(result_df) != 0:
-                data_list.append({"link": result_df["value"].iloc[-1], "name": self.df.iloc[i]["sender_name"]})
+        for message in self.df.itertuples(index=False):
+            if link := get_message_header(message.payload, "List-Unsubscribe"):
+                data_list.append({"link": link, "name": message.sender_name})
 
         retrieved_df = pd.DataFrame(data_list, columns=["link", "name"])
 
@@ -99,7 +110,7 @@ class Analytics:
 
 
 def print_series_as_table(series: pd.Series, title: str, name_col: str, val_col: str, color: str = "cyan"):
-    table = Table(title=title, show_header=True, header_style=f"bold {color}")
+    table = Table(title=title, show_header=True, header_style=f"bold {color}", expand=True)
     table.add_column(name_col, style="bold")
     table.add_column(val_col, justify="right")
 
@@ -110,19 +121,59 @@ def print_series_as_table(series: pd.Series, title: str, name_col: str, val_col:
     print()
 
 
-def print_df_as_table(df: pd.DataFrame, title: str, color: str = "magenta"):
+def print_df_as_table(df: pd.DataFrame, title: str, color: str = "magenta", caption: str | None = None, *, numbered: bool = False):
     if df.empty:
-        Console().print(f"[bold yellow]No data available for: {title}[/bold yellow]\n")
+        Console().print(f'\nThere is no available data for the table "[underline]{escape(title)}[/]"\n', style="yellow", highlight=False)
         return
-    table = Table(title=title, show_header=True, header_style=f"bold {color}")
-    for col in df.columns:
-        table.add_column(col)
+    table = Table(title=title, caption=caption, show_header=True, header_style=f"bold {color}", show_lines=True, expand=True)
+    has_sender = "sender_name" in df.columns and "sender_email" in df.columns
+    columns = [col for col in df.columns if not (has_sender and col in ("sender_name", "sender_email"))]
+    labels = {
+        "total_received": "Received",
+        "total_read": "Marked as read",
+        "read_percentage": "Read rate",
+        "total_receivers": "Inboxes",
+        "receivers_list": "Received by",
+    }
+    if numbered:
+        table.add_column("#", justify="right", style="cyan")
+    if has_sender:
+        table.add_column("Sender", overflow="fold")
+    for col in columns:
+        justify = "right" if col in ("total_received", "total_read", "read_percentage", "total_receivers") else "left"
+        table.add_column(labels.get(col, col.replace("_", " ").title()), justify=justify, overflow="fold")
 
-    for _, row in df.iterrows():
-        table.add_row(*[str(val) for val in row])
+    for number, (_, row) in enumerate(df.iterrows(), start=1):
+        values = [str(number)] if numbered else []
+        if has_sender:
+            sender = Text(str(row["sender_name"]))
+            sender.append("\n" + str(row["sender_email"]), style="dim")
+            values.append(sender)
+        for col in columns:
+            if col == "read_percentage":
+                values.append(Text(f"{row[col]:.2f}%"))
+            elif col == "receivers_list":
+                values.append(Text("\n".join(str(email) for email in row[col])))
+            else:
+                values.append(Text(str(row[col])))
+        table.add_row(*values)
 
     Console().print(table)
     print()
+
+
+def print_subscriptions_to_review(analytics: Analytics) -> None:
+    unsubscribe_df, _ = analytics.identify_newsletters()
+    print_df_as_table(
+        unsubscribe_df,
+        "Subscriptions to review",
+        "magenta",
+        caption="Senders with at least 4 messages, sorted by read rate. Counts include all messages from detected sender names.",
+    )
+
+
+def print_shared_senders(analytics: Analytics) -> None:
+    print_df_as_table(analytics.common_senders(), "Senders shared across inboxes", "magenta")
 
 
 if __name__ == "__main__":
@@ -137,18 +188,12 @@ if __name__ == "__main__":
     anal = Analytics(user_id, [EMAIL_1, EMAIL_2, EMAIL_3])
 
     console = Console()
-    console.print("\n" + "=" * 80, style="bold blue")
-    console.print(" GMAIL MAIL ANALYTICS DASHBOARD ".center(80, "="), style="bold green")
-    console.print("=" * 80 + "\n", style="bold blue")
+    console.print()
+    console.rule("[bold green]Gmail Mail Analytics[/bold green]", style="blue")
+    console.print()
 
     # top_senders = anal.get_top_senders(limit=100)
     # print_series_as_table(top_senders, "Top Email Senders", "Sender Email", "Count", "cyan")
 
-    (unsubscribe_df, retrieved_df) = anal.identify_newsletters()
-    if unsubscribe_df is not None:
-        print_df_as_table(retrieved_df, "Unsubscribe Links", "magenta")
-        print_df_as_table(unsubscribe_df, "Newsletter Unsubscribe Recommendations (Read % < 100%)", "magenta")
-
-    common_senders = anal.common_senders()
-    if common_senders is not None:
-        print_df_as_table(common_senders, "Common Senders", "magenta")
+    print_subscriptions_to_review(anal)
+    print_shared_senders(anal)
